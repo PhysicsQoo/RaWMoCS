@@ -39,6 +39,19 @@ class ScopeTests(unittest.TestCase):
         self.assertTrue(r["python_contract"])
         self.assertTrue(r["native_contract"])
         self.assertFalse(r["release_authorized"])
+    def test_release_contract_only_does_not_compile(self):
+        for p in ("scripts/wheel_release.py", "scripts/test_wheel_release.py",
+                  "scripts/stable_release.py", "scripts/test_stable_release.py"):
+            report = classify(row(p))
+            self.assertEqual(report["scope"], "RELEASE_CONTRACT")
+            self.assertFalse(report["native_contract"])
+            self.assertFalse(report["python_contract"])
+            self.assertFalse(wasm_recipe_changed(report))
+            self.assertFalse(playground_changed(report))
+            self.assertFalse(report["release_authorized"])
+            self.assertTrue(classify(row(p) + row("crates/rawmocs-python/src/lib.rs"))["native_contract"])
+            self.assertTrue(classify(row(p, "D", "100644", "000000"))["native_contract"])
+
     def test_binding(self):
         r = classify(row("crates/rawmocs-python/src/lib.rs"))
         self.assertEqual(r["scope"], "BINDING")
@@ -97,12 +110,12 @@ class ManualLongCI(unittest.TestCase):
             self.assertEqual(self.job_guard("rust-science.yml", name),
                              "if: github.event_name == 'workflow_dispatch' && inputs.suite == 'full'")
 
-    def test_wheel_candidate_jobs_explicit_or_scoped_pr_only(self):
+    def test_wheel_candidate_jobs_explicit_or_one_shot_label_only(self):
         guard = ("if: github.event_name == 'workflow_dispatch' && "
                  "(inputs.suite == 'full' || inputs.suite == 'wheels') || "
-                 "(github.event_name == 'pull_request' && "
-                 "github.event.pull_request.head.repo.full_name == github.repository && "
-                 "github.head_ref == 'maintenance/python-wheel-admission')")
+                 "(github.event_name == 'pull_request' && github.event.action == 'labeled' && "
+                 "github.event.label.name == 'ci-wheel-full' && "
+                 "github.event.pull_request.head.repo.full_name == github.repository)")
         self.assertEqual(self.job_guard("rust-science.yml", "python-portability"), guard)
         self.assertEqual(self.job_guard("rust-science.yml", "python-manylinux"),
                          guard.replace("inputs.suite == 'wheels')", "inputs.suite == 'wheels' || inputs.suite == 'wheel-relink')"))
@@ -117,6 +130,9 @@ class ManualLongCI(unittest.TestCase):
         for suite in ("wheels", "wheel-contract", "wheel-relink"):
             self.assertIn("inputs.suite != '" + suite + "'", core)
         self.assertIn("python3 scripts/test_wheel_release.py", core)
+        self.assertIn("python3 scripts/test_stable_release.py", core)
+        self.assertIn("types: [opened, synchronize, reopened, labeled]", source)
+        self.assertNotIn("github.head_ref == 'maintenance/python-wheel-admission'", source)
         linux = source.split("\n  python-manylinux:\n", 1)[1].split("\n  python-wheel-consumer:\n", 1)[0]
         self.assertIn("inputs.suite == 'wheel-relink' && '[", linux)
         self.assertIn('== workflow_dispatch && "${{ inputs.suite }}" == wheel-relink', linux)
@@ -126,7 +142,8 @@ class ManualLongCI(unittest.TestCase):
         for name in ("Prototype Python native wheel and API contract", "Archive Python packaging evidence"):
             guard = source.split("- name: " + name + "\n", 1)[1].splitlines()[0]
             self.assertIn("!(github.event_name == 'workflow_dispatch'", guard)
-            self.assertIn("maintenance/python-wheel-admission", guard)
+            self.assertIn("github.event.action == 'labeled'", guard)
+            self.assertIn("ci-wheel-full", guard)
 
     def test_wheel_consumer_reuses_same_run_artifacts(self):
         source = (self.root / "rust-science.yml").read_text()

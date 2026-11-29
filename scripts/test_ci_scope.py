@@ -93,10 +93,22 @@ class ManualLongCI(unittest.TestCase):
         return next(l.strip() for l in lines[start:end] if l.startswith("    if: "))
 
     def test_science_long_jobs_dispatch_only(self):
-        for name in ("release-native-transport", "release-native-paired",
-                     "python-portability", "python-manylinux", "a0-science"):
+        for name in ("release-native-transport", "release-native-paired", "a0-science"):
             self.assertEqual(self.job_guard("rust-science.yml", name),
                              "if: github.event_name == 'workflow_dispatch' && inputs.suite == 'full'")
+
+    def test_wheel_candidate_jobs_explicit_or_scoped_pr_only(self):
+        guard = ("if: github.event_name == 'workflow_dispatch' && "
+                 "(inputs.suite == 'full' || inputs.suite == 'wheels') || "
+                 "(github.event_name == 'pull_request' && "
+                 "github.event.pull_request.head.repo.full_name == github.repository && "
+                 "github.head_ref == 'maintenance/python-wheel-admission')")
+        for name in ("python-portability", "python-manylinux"):
+            self.assertEqual(self.job_guard("rust-science.yml", name), guard)
+        source = (self.root / "rust-science.yml").read_text()
+        self.assertIn("os: [macos-15, macos-15-intel]", source)
+        self.assertIn("path: ${{ runner.temp }}/rawmocs-platform/", source)
+        self.assertIn("${{ runner.temp }}/manylinux-evidence/*.whl", source)
 
     def test_wasm_full_admission_not_routine_push(self):
         guard = self.job_guard('rust-science.yml', 'wasm-contract')

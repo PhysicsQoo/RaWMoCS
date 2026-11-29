@@ -19,6 +19,8 @@ SITE = {"playground/release.json", "playground/index.html", "playground/app.js",
         "scripts/playground/smoke.py", "scripts/playground/test_assemble.py"}
 PACKAGE = {"pyproject.toml", "scripts/python_package_candidate.py",
            "scripts/python_source_inventory.py", "scripts/test_python_package_candidate.py"}
+RELEASE_CONTRACT = {"scripts/wheel_release.py", "scripts/test_wheel_release.py",
+                    "scripts/stable_release.py", "scripts/test_stable_release.py"}
 BINDING = {"python/rawmocs/__init__.py", "python/tests/test_native_api.py",
            "python/tests/test_native_boundary.py", "crates/rawmocs-python/src/lib.rs",
            "crates/rawmocs-python/Cargo.toml", "crates/rawmocs-python/Cargo.lock"}
@@ -47,13 +49,15 @@ def classify(raw):
             category = "SITE"
         elif path in PACKAGE:
             category = "PACKAGE"
+        elif path in RELEASE_CONTRACT:
+            category = "RELEASE_CONTRACT"
         elif path in BINDING:
             category = "BINDING"
         else:
             category = "CORE_OR_UNKNOWN"
         paths[path] = category
     categories = set(paths.values())
-    scope = next((x for x in ("CORE_OR_UNKNOWN", "BINDING", "PACKAGE", "SITE", "DOCS") if x in categories), "DOCS")
+    scope = next((x for x in ("CORE_OR_UNKNOWN", "BINDING", "PACKAGE", "RELEASE_CONTRACT", "SITE", "DOCS") if x in categories), "DOCS")
     return {"scope": scope, "paths": paths,
             "native_contract": bool(categories & {"PACKAGE", "BINDING", "CORE_OR_UNKNOWN"}),
             "python_contract": bool(categories & {"PACKAGE", "BINDING", "CORE_OR_UNKNOWN"}),

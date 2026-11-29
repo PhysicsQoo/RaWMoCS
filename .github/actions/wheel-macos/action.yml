@@ -1,0 +1,46 @@
+name: Build native macOS wheel
+description: Shared read-only native Python wheel qualification
+inputs:
+  os:
+    description: os
+    required: true
+runs:
+  using: composite
+  steps:
+    - uses: dtolnay/rust-toolchain@master
+      with:
+        toolchain: '1.100.1'
+        components: rust-src
+    - uses: actions/setup-python@v5
+      with:
+        python-version: '3.12'
+    - name: Build and test native platform wheel
+      shell: bash
+      run: |
+        set -euo pipefail
+        python -m pip install maturin==1.8.3
+        test -f crates/rawmocs-python/Cargo.lock
+        git show HEAD:crates/rawmocs-python/Cargo.lock | cmp - crates/rawmocs-python/Cargo.lock
+        python scripts/wheel_source/wheel_source.py candidate "$GITHUB_WORKSPACE" "$RUNNER_TEMP/rawmocs-platform"
+        python -m venv "$RUNNER_TEMP/rawmocs-platform-env"
+        source "$RUNNER_TEMP/rawmocs-platform-env/bin/activate"
+        python -m pip install --no-index "$RUNNER_TEMP"/rawmocs-platform/*.whl
+        (
+          cd "$RUNNER_TEMP"
+          python -I -m unittest discover -s "$GITHUB_WORKSPACE/python/tests" -v
+        ) 2>&1 | tee "$RUNNER_TEMP/rawmocs-platform/contract.log"
+        arch=$(uname -m)
+        platform="macosx_[0-9]+_[0-9]+_$arch"
+        shasum -a 256 "$RUNNER_TEMP"/rawmocs-platform/*.whl > "$RUNNER_TEMP/rawmocs-platform/wheel.sha256"
+        cargo metadata --locked --manifest-path crates/rawmocs-python/Cargo.toml --format-version 1 > "$RUNNER_TEMP/rawmocs-platform/cargo-metadata.json"
+        (python -VV; rustc -Vv; sw_vers; uname -m) > "$RUNNER_TEMP/rawmocs-platform/build-environment.txt"
+        unzip -q "$RUNNER_TEMP"/rawmocs-platform/*.whl -d "$RUNNER_TEMP/wheel-inspect"
+        find "$RUNNER_TEMP/wheel-inspect" -type f -name '*.so' -exec otool -L {} \; > "$RUNNER_TEMP/rawmocs-platform/native-linkage.txt"
+        find "$RUNNER_TEMP/wheel-inspect" -type f -name '*.so' -exec otool -l {} \; > "$RUNNER_TEMP/rawmocs-platform/native-load-commands.txt"
+        test -s "$RUNNER_TEMP/rawmocs-platform/native-linkage.txt"
+        python scripts/python_package_candidate.py --wheel "$RUNNER_TEMP"/rawmocs-platform/*.whl --platform "$platform" --out "$RUNNER_TEMP/rawmocs-platform/package-candidate.json"
+    - uses: actions/upload-artifact@v4
+      with:
+        name: rawmocs-python-${{ inputs.os }}
+        path: ${{ runner.temp }}/rawmocs-platform/
+        if-no-files-found: error

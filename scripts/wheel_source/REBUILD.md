@@ -8,7 +8,7 @@ numerical libraries retain their respective licenses. No additional
 restriction on modifying those libraries or reverse engineering to debug
 such modifications is imposed.
 
-Extract the archive and install CPython 3.12, maturin 1.8.3, Rust 1.100.1
+Extract the archive and install CPython 3.12, maturin 1.8.3, Rust 1.100.1 (including rust-src)
 and platform build prerequisites (C compiler, make, m4, and a compatible
 SDK). For Linux use the matching manylinux_2_28 architecture environment;
 for macOS use the matching architecture and deployment target. With the

@@ -90,14 +90,21 @@ def prepare(repo, source, revision, version):
         root = notices / "registry" / name
         require(root.is_dir() and any(p.is_file() for p in root.rglob("*")), "missing LGPL notices: " + name)
     sysroot = Path(output("rustc", "--print", "sysroot").decode().strip())
-    # Rust distribution notices, including both standard license texts.
+    # Match the previously admitted WASM inventory's toolchain source roots.
     rust = notices / "rust"
-    for p in sorted((sysroot / "share/doc/rust").glob("*")):
-        if p.is_file() and notice(p.name):
-            rust.mkdir(exist_ok=True)
-            shutil.copyfile(p, rust / p.name)
-    require((rust / "LICENSE-MIT").is_file() and (rust / "LICENSE-APACHE").is_file(),
-            "Rust runtime notices missing")
+    rustlib = sysroot / "lib/rustlib/src/rust"
+    require((rustlib / "library").is_dir(), "matching rust-src missing")
+    for origin, dest in ((sysroot / "share/doc/rust", rust / "distribution"),
+                         (sysroot / "share/doc/rust/html", rust / "html"),
+                         (rustlib, rust / "source")):
+        for p in sorted(origin.glob("*")):
+            if p.is_file() and notice(p.name):
+                dest.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(p, dest / p.name)
+    copy_notices(rustlib / "library", rust / "library")
+    names = {p.name.upper() for p in rust.rglob("*") if p.is_file()}
+    require({"LICENSE-MIT", "LICENSE-APACHE"} <= names and
+            any(n.startswith("COPYRIGHT") for n in names), "Rust runtime notices missing")
     (notices / "README.txt").write_text(
         "RaWMoCS is MIT licensed. Bundled Rust and numerical dependencies retain their own licenses.\n"
         "Rug, gmp-mpfr-sys, GMP and MPFR may be statically linked; their applicable LGPL terms remain in force.\n"

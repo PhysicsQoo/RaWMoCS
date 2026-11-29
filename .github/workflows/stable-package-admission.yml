@@ -1,7 +1,7 @@
 name: Stable package admission (read only)
 on:
   push:
-    branches: ['release/v*']
+    branches: [main, 'release/v*']
     paths:
       - 'crates/rawmocs-*/**'
       - 'packaging/rawmocs/**'
@@ -32,6 +32,7 @@ concurrency:
   cancel-in-progress: true
 jobs:
   crate:
+    if: github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/heads/release/v') || (github.ref == 'refs/heads/main' && contains(github.event.head_commit.message, '[admit-stable]'))
     runs-on: ubuntu-24.04
     timeout-minutes: 12
     steps:
@@ -59,6 +60,7 @@ jobs:
           path: ${{ runner.temp }}/stable-crate/
           if-no-files-found: warn
   source:
+    if: github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/heads/release/v') || (github.ref == 'refs/heads/main' && contains(github.event.head_commit.message, '[admit-stable]'))
     runs-on: ubuntu-24.04
     timeout-minutes: 12
     steps:
@@ -84,6 +86,7 @@ jobs:
           if-no-files-found: warn
 
   wasm:
+    if: github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/heads/release/v') || (github.ref == 'refs/heads/main' && contains(github.event.head_commit.message, '[admit-stable]'))
     runs-on: ubuntu-24.04
     timeout-minutes: 28
     steps:
@@ -100,6 +103,7 @@ jobs:
           include-hidden-files: true
           if-no-files-found: error
   python-portability:
+    if: github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/heads/release/v') || (github.ref == 'refs/heads/main' && contains(github.event.head_commit.message, '[admit-stable]'))
     name: wheel-producer-${{ matrix.os }}
     timeout-minutes: 25
     strategy:
@@ -117,6 +121,7 @@ jobs:
           os: ${{ matrix.os }}
 
   python-manylinux:
+    if: github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/heads/release/v') || (github.ref == 'refs/heads/main' && contains(github.event.head_commit.message, '[admit-stable]'))
     name: wheel-producer-${{ matrix.arch }}
     timeout-minutes: 30
     strategy:

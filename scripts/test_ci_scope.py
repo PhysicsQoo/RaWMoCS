@@ -164,6 +164,17 @@ class ManualLongCI(unittest.TestCase):
         self.assertNotIn("rust-toolchain", consumer)
         self.assertIn("scripts/wheel_source/verify.py", consumer)
 
+    def test_stable_main_push_requires_explicit_admission_intent(self):
+        source = (self.root / "stable-package-admission.yml").read_text()
+        self.assertIn("branches: [main, 'release/v*']", source)
+        for job in ("crate", "source", "wasm", "python-portability", "python-manylinux"):
+            guard = self.job_guard("stable-package-admission.yml", job)
+            self.assertIn("github.ref == 'refs/heads/main' && contains(github.event.head_commit.message, '[admit-stable]')", guard)
+            self.assertIn("github.event_name == 'workflow_dispatch'", guard)
+        self.assertNotIn("[publish-stable]", source)
+        self.assertNotIn("contents: write", source)
+        self.assertNotIn("id-token: write", source)
+
     def test_stable_uses_same_wheel_actions(self):
         stable = (self.root / "stable-package-admission.yml").read_text()
         routine = (self.root / "rust-science.yml").read_text()

@@ -123,6 +123,7 @@ class ManualLongCI(unittest.TestCase):
         self.assertNotIn("cargo build", consumer)
         self.assertNotIn("rust-toolchain", consumer)
         self.assertEqual(consumer.count("artifact: rawmocs-"), 4)
+        self.assertIn("scripts/wheel_source/verify.py", consumer)
 
     def test_wasm_full_admission_not_routine_push(self):
         guard = self.job_guard('rust-science.yml', 'wasm-contract')

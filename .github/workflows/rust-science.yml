@@ -299,6 +299,7 @@ jobs:
           mkdir -p "$RUNNER_TEMP/wheel-consumer"
           python scripts/python_package_candidate.py --wheel "$RUNNER_TEMP"/wheel-input/*.whl --platform "${{ matrix.platform }}" --out "$RUNNER_TEMP/wheel-consumer/package-candidate.json"
           cmp "$RUNNER_TEMP/wheel-input/package-candidate.json" "$RUNNER_TEMP/wheel-consumer/package-candidate.json"
+          python scripts/wheel_source/verify.py "$RUNNER_TEMP/wheel-input" "$GITHUB_WORKSPACE" "$GITHUB_SHA" "${{ matrix.platform }}" "$RUNNER_TEMP/wheel-consumer/wheel-source-review.json"
       - name: Install downloaded Linux wheel in compiler-free network-disabled runtime
         if: runner.os == 'Linux'
         shell: bash

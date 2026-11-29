@@ -241,6 +241,9 @@ jobs:
             /tmp/installed/bin/python -I -m unittest discover -s /tmp/source/python/tests -v 2>&1 | tee /out/contract.log
             sha256sum /out/*.whl > /out/wheel.sha256
             python /tmp/source/scripts/python_package_candidate.py --wheel /out/*.whl --platform manylinux_2_28_${{ matrix.arch }} --out /out/package-candidate.json
+            if [[ "${{ matrix.arch }}" == x86_64 && "${{ github.event_name }}" == pull_request && "${{ github.head_ref }}" == maintenance/python-wheel-admission ]]; then
+              python /tmp/source/scripts/wheel_source/relink_witness.py /out /tmp/source "$GITHUB_SHA" /out/relink-evidence
+            fi
           '
       - uses: actions/upload-artifact@v4
         if: always()
@@ -253,6 +256,7 @@ jobs:
             ${{ runner.temp }}/manylinux-evidence/*.txt
             ${{ runner.temp }}/manylinux-evidence/*.log
             ${{ runner.temp }}/manylinux-evidence/*.sha256
+            ${{ runner.temp }}/manylinux-evidence/relink-evidence/
           if-no-files-found: error
 
   python-wheel-consumer:

@@ -7,6 +7,7 @@ from release_python_source import verify_python_assets, archive_files
 from urllib.request import Request, urlopen
 from stable_crate_assets import verify_crate
 from wasm_release import NAME as WASM_NAME, validate_pin, read_zip, release_assets as wasm_assets
+from wheel_release import PLATFORMS, validate_pin as validate_wheel_pin, candidate_payload, reviewed_payload
 
 REQUEST=Path("releases/stable-request.json")
 BASE_VERSION="0.4.0"
@@ -15,10 +16,14 @@ NAMES={"crate":"rawmocs-stable-crate-admission","source":"rawmocs-stable-source-
 STEPS={"crate":{"Verify version and source scope","Stage and verify exact single stable crate"},
        "source":{"Verify stable CLI and Python extracted sources"},
        "wasm":{"Stage canonical Rust package and build both targets"},
-       "assets":{"Replay exact unified publisher asset contract"}}
+       "assets":{"Replay exact unified publisher asset contract"},
+       **{f"wheel-producer-{os}":{"Build native macOS wheel"} for os in ("macos-15","macos-15-intel")},
+       **{f"wheel-producer-{arch}":{"Build native manylinux wheel"} for arch in ("x86_64","aarch64")},
+       **{f"wheel-consumer-{p}":{"Verify and install exact wheel"} for p in PLATFORMS}}
 def validate_request(r):
     fields={"version","revision","admission_run","artifacts","notes"}
-    require(set(r)==fields|{"wasm"},"unified release request fields")
+    require(set(r)==fields|{"wasm","wheels"},"unified release request fields")
+    validate_wheel_pin(r["wheels"])
     validate_pin(r["wasm"])
     require(r["wasm"]["run"]==r["admission_run"],"WASM must share native package admission run")
     v=r["version"]
@@ -28,6 +33,8 @@ def validate_request(r):
     require(set(r["artifacts"])==set(NAMES),"artifact set")
     for a in r["artifacts"].values():
         require(set(a)=={"id","digest"} and type(a["id"]) is int and a["id"]>0 and re.fullmatch(r"sha256:[0-9a-f]{64}",a["digest"]),"artifact identity")
+    ids=[p["id"] for p in r["artifacts"].values()]+[r["wasm"]["id"]]+[a["id"] for p in r["wheels"]["platforms"].values() for a in p.values()]
+    require(len(ids)==len(set(ids)),"duplicate admission artifact IDs")
     require(r["notes"]==f"releases/v{v}.md","notes path")
 def request():
     r=json.loads(REQUEST.read_text());validate_request(r)
@@ -59,6 +66,8 @@ def verify_run(r,d,jobs):
 def artifact(r,key):
     a=r["wasm"] if key=="wasm" else r["artifacts"][key]
     name=WASM_NAME if key=="wasm" else NAMES[key]
+    return pinned_artifact(r,a,name)
+def pinned_artifact(r,a,name):
     ep=f"repos/{REPO}/actions/artifacts/{a['id']}"
     info=api(ep)
     require(info["id"]==a["id"] and info["name"]==name and info["digest"]==a["digest"] and not info["expired"] and info["workflow_run"]["id"]==r["admission_run"] and info["workflow_run"]["head_sha"]==r["revision"],"artifact metadata")
@@ -70,6 +79,7 @@ def prepare(r):
     changed=run("git","diff","--name-only","--no-renames",r["revision"],h).decode().splitlines()
     allowed={str(REQUEST)}
     if "wasm" in r:allowed.add(f"releases/v{r['version']}-wasm-review.json")
+    allowed.add(f"releases/v{r['version']}-wheel-review.json")
     require(set(changed)<=allowed,"unadmitted changes since package admission")
     require(not workflow_changes(r["revision"],h),"workflow changed since package admission")
     ep=f"repos/{REPO}/actions/runs/{r['admission_run']}"
@@ -80,6 +90,26 @@ def prepare(r):
     review=Path(f"releases/v{v}-wasm-review.json")
     require(review.is_file() and not review.is_symlink(),"WASM redistribution review missing")
     assets.update(wasm_assets(r,w,p[crate],src,p["source-map.json"],review.read_bytes()))
+    wheel_review=Path(f"releases/v{v}-wheel-review.json")
+    require(wheel_review.is_file() and not wheel_review.is_symlink(),"wheel redistribution review missing")
+    producers={};consumers={}
+    for platform,name in PLATFORMS.items():
+        pin=r["wheels"]["platforms"][platform]
+        producers[platform]=pinned_artifact(r,pin["producer"],name)
+        consumers[platform]=pinned_artifact(r,pin["consumer"],name+"-consumer")
+    # The publisher checkout includes the approval/request files; use the exact
+    # admitted checkout for source replay. No build or install occurs here.
+    with tempfile.TemporaryDirectory() as tmp:
+        checkout=Path(tmp)/"source"
+        subprocess.run(["git","worktree","add","--detach",str(checkout),r["revision"]],check=True)
+        try:
+            native=candidate_payload(v,r["revision"],producers,consumers,checkout)
+        finally:
+            subprocess.run(["git","worktree","remove","--force",str(checkout)],check=True)
+    native=reviewed_payload(r,native,wheel_review.read_bytes())
+    require(not (set(assets)&set(native)),"wheel asset collision")
+    assets.update(native)
+    print("STABLE_NATIVE_WHEEL_ASSET_ADMISSION_PASS",r["revision"],flush=True)
     print("STABLE_WASM_ASSET_ADMISSION_PASS",r["revision"],flush=True)
     print("STABLE_PACKAGE_ADMISSION_PASS",r["revision"],r["crate_sha256"],flush=True)
     return assets

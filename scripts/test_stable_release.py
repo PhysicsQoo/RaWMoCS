@@ -4,11 +4,18 @@ from copy import deepcopy
 from unittest.mock import patch
 from stable_release import verify_exact_draft, preflight
 from release_source import digest
+from wheel_release import PLATFORMS
 class StableReleaseTests(unittest.TestCase):
     def setUp(self):
         self.v="0.4.1";self.sha="a"*64;self.rev="b"*40
         self.base={"vers":"0.4.0","cksum":BASE_SHA,"yanked":False}
         self.r={"version":self.v,"revision":self.rev,"admission_run":123,"notes":"releases/v0.4.1.md","artifacts":{k:{"id":i+1,"digest":"sha256:"+self.sha} for i,k in enumerate(NAMES)},"wasm":{"run":123,"id":3,"digest":"sha256:"+self.sha,"review_sha256":self.sha}}
+        self.r["wheels"]={"platforms":{p:{"producer":{"id":10+2*i,"digest":"sha256:"+self.sha},"consumer":{"id":11+2*i,"digest":"sha256:"+self.sha}} for i,p in enumerate(PLATFORMS)},"review_sha256":self.sha}
+    def test_wheel_pins_required_and_unique(self):
+        r=deepcopy(self.r);del r["wheels"]
+        with self.assertRaises(ValueError):validate_request(r)
+        r=deepcopy(self.r);r["wheels"]["platforms"][next(iter(PLATFORMS))]["producer"]["id"]=r["artifacts"]["crate"]["id"]
+        with self.assertRaises(ValueError):validate_request(r)
     def test_registry_new_and_resume(self):
         rows=[self.base,{"vers":"0.4.0-rc.1","cksum":"c"*64,"yanked":False}]
         self.assertEqual(index_state(rows,self.v,self.sha),"READY")

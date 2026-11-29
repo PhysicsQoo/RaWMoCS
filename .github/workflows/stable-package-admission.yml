@@ -187,3 +187,8 @@ jobs:
           path: ${{ runner.temp }}/admission
       - name: Replay exact unified publisher asset contract
         run: python3 scripts/replay_unified_admission.py "$RUNNER_TEMP/admission"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: rawmocs-wheel-distribution-manifest
+          path: ${{ runner.temp }}/admission/wheel-distribution.json
+          if-no-files-found: error

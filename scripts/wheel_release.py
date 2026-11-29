@@ -80,8 +80,30 @@ def candidate_payload(version, revision, producers, consumers, repo):
                 "source_receipt_sha256": digest(p["wheel-source-candidate.json"]),
                 "consumer_receipt_sha256": digest(c["wheel-source-review.json"]),
             }
+    # One modified-library witness for this exact release source, not each
+    # platform and not routine CI. Never include the modified wheel in assets.
+    p=producers["manylinux_2_28_x86_64"]
+    raw=p["relink-evidence/relink-witness.json"]
+    witness=json.loads(raw)
+    x=platform_receipts["manylinux_2_28_x86_64"]
+    marker=b"RAWMOCS_TEST_ONLY_MODIFIED_MPFR_GET_STR"
+    original=p["relink-evidence/original.log"];modified=p["relink-evidence/modified.log"]
+    require(witness["status"]=="WHEEL_MODIFIED_MPFR_RELINK_WITNESS_PASS" and
+            witness["revision"]==revision and witness["version"]==version and
+            witness["platform"]=="manylinux_2_28_x86_64" and
+            witness["wheel_sha256"]==x["wheel"]["sha256"] and
+            witness["source_sha256"]==x["source"]["sha256"] and
+            witness["modified_wheel_sha256"]!=witness["wheel_sha256"] and
+            witness["original_source_sha256"]!=witness["modified_source_sha256"] and
+            witness["modified_wheel_distributed"] is False and
+            witness["publication_authorized"] is False and witness["distribution_authorized"] is False,
+            "exact release relink witness mismatch")
+    require(b"REL LINK API PASS" in original and b"REL LINK API PASS" in modified and
+            marker not in original and marker in modified, "modified library runtime marker missing")
     manifest = {"schema": 1, "version": version, "revision": revision,
-                "platforms": platform_receipts}
+                "platforms": platform_receipts, "relink": {
+                    "receipt": witness, "receipt_sha256": digest(raw),
+                    "original_log_sha256": digest(original), "modified_log_sha256": digest(modified)}}
     assets["wheel-distribution.json"] = (json.dumps(manifest, sort_keys=True, indent=2) + "\n").encode()
     return assets
 

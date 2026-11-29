@@ -1,5 +1,6 @@
 import json
 import unittest
+from test_wheel_evidence_reuse import EvidenceReuseTests
 from copy import deepcopy
 from wheel_release import PLATFORMS, SCOPE, digest, reviewed_payload, validate_pin
 

@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       suite:
-        description: 'fast: bounded checks (default); wasm: manual WASM candidate check; full: manual long scientific evaluation; wheels: manual native wheel candidates; rationalized: manual v0.2.2 rehearsal; memory modes: manual research; playground-deploy: publish tested official site from main'
+        description: 'fast: bounded checks (default); wasm: manual WASM candidate check; full: manual long scientific evaluation; wheels: four-platform native wheel candidates; wheel-contract: lightweight release contract only; wheel-relink: Linux x86_64 modified library witness only; rationalized: manual v0.2.2 rehearsal; memory modes: manual research; playground-deploy: publish tested official site from main'
         type: choice
-        options: [fast, full, wheels, wasm, rationalized, memory-attribution, memory-rust-scout, memory-python-scout, playground, playground-deploy]
+        options: [fast, full, wheels, wheel-contract, wheel-relink, wasm, rationalized, memory-attribution, memory-rust-scout, memory-python-scout, playground, playground-deploy]
         default: fast
         required: true
 
@@ -50,7 +50,7 @@ jobs:
       - name: Route native contracts
         id: native-route
         env:
-          REQUIRED: ${{ (github.event_name == 'workflow_dispatch' && inputs.suite != 'playground' && inputs.suite != 'playground-deploy') || (github.event_name != 'workflow_dispatch' && (steps.scope.outputs.native_contract == 'true' || contains(github.event.head_commit.message, '[release-package]') || (github.event_name == 'pull_request' && (startsWith(github.head_ref, 'release/prepare-') || github.head_ref == 'maintenance/parallel-release-ci' || github.head_ref == 'research/v021-shared-rust-core' || github.head_ref == 'research/v022-ci-rationalization' || github.head_ref == 'research/python-api')))) }}
+          REQUIRED: ${{ (github.event_name == 'workflow_dispatch' && inputs.suite != 'playground' && inputs.suite != 'playground-deploy' && inputs.suite != 'wheels' && inputs.suite != 'wheel-contract' && inputs.suite != 'wheel-relink') || (github.event_name != 'workflow_dispatch' && (steps.scope.outputs.native_contract == 'true' || contains(github.event.head_commit.message, '[release-package]') || (github.event_name == 'pull_request' && (startsWith(github.head_ref, 'release/prepare-') || github.head_ref == 'maintenance/parallel-release-ci' || github.head_ref == 'research/v021-shared-rust-core' || github.head_ref == 'research/v022-ci-rationalization' || github.head_ref == 'research/python-api')))) }}
         run: |
           case "$REQUIRED" in true|false) ;; *) exit 1 ;; esac
           echo "required=$REQUIRED" >> "$GITHUB_OUTPUT"
@@ -81,6 +81,7 @@ jobs:
         run: |
           python3 scripts/test_release_source.py
           python3 scripts/test_release_python_source.py
+          python3 scripts/test_wheel_release.py
       - name: Verify v0.2.2 scope classification rejects unknown changes
         run: python3 scripts/ci_scope_v022.py --self-test
       - name: Observe v0.2.2 scope classification without changing admission
@@ -162,9 +163,6 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
-      - uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: crates/rawmocs-python -> target
       - name: Build and test native platform wheel
         shell: bash
         run: |
@@ -197,18 +195,12 @@ jobs:
           if-no-files-found: error
 
   python-manylinux:
-    if: github.event_name == 'workflow_dispatch' && (inputs.suite == 'full' || inputs.suite == 'wheels') || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'maintenance/python-wheel-admission')
+    if: github.event_name == 'workflow_dispatch' && (inputs.suite == 'full' || inputs.suite == 'wheels' || inputs.suite == 'wheel-relink') || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'maintenance/python-wheel-admission')
     timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - os: ubuntu-24.04
-            arch: x86_64
-            image: quay.io/pypa/manylinux_2_28_x86_64@sha256:138aa47510791068def4919c447e639cbcf5b40ccd70950015782bfda3f0503f
-          - os: ubuntu-24.04-arm
-            arch: aarch64
-            image: quay.io/pypa/manylinux_2_28_aarch64@sha256:e54f92a88be36c7a085264875afa7d21251f20dd9dccc9e2fbddaa554f45ba82
+        include: ${{ fromJSON(github.event_name == 'workflow_dispatch' && inputs.suite == 'wheel-relink' && '[{"os":"ubuntu-24.04","arch":"x86_64","image":"quay.io/pypa/manylinux_2_28_x86_64@sha256:138aa47510791068def4919c447e639cbcf5b40ccd70950015782bfda3f0503f"}]' || '[{"os":"ubuntu-24.04","arch":"x86_64","image":"quay.io/pypa/manylinux_2_28_x86_64@sha256:138aa47510791068def4919c447e639cbcf5b40ccd70950015782bfda3f0503f"},{"os":"ubuntu-24.04-arm","arch":"aarch64","image":"quay.io/pypa/manylinux_2_28_aarch64@sha256:e54f92a88be36c7a085264875afa7d21251f20dd9dccc9e2fbddaa554f45ba82"}]') }}
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -241,7 +233,7 @@ jobs:
             /tmp/installed/bin/python -I -m unittest discover -s /tmp/source/python/tests -v 2>&1 | tee /out/contract.log
             sha256sum /out/*.whl > /out/wheel.sha256
             python /tmp/source/scripts/python_package_candidate.py --wheel /out/*.whl --platform manylinux_2_28_${{ matrix.arch }} --out /out/package-candidate.json
-            if [[ "${{ matrix.arch }}" == x86_64 && "${{ github.event_name }}" == pull_request && "${{ github.head_ref }}" == maintenance/python-wheel-admission ]]; then
+            if [[ "${{ matrix.arch }}" == x86_64 && "${{ github.event_name }}" == workflow_dispatch && "${{ inputs.suite }}" == wheel-relink ]]; then
               python /tmp/source/scripts/wheel_source/relink_witness.py /out /tmp/source "$GITHUB_SHA" /out/relink-evidence
             fi
           '
@@ -379,7 +371,7 @@ jobs:
           cargo test --locked --release --manifest-path "$manifest" --lib in_flight_cancellation_at_real_checkpoints -- --nocapture
           cargo build --locked --release --manifest-path "$manifest"
       - name: Prototype Python native wheel and API contract
-        if: ((needs.core.outputs.python_contract == 'true' && env.SCIENCE_SUITE == 'fast') || ((github.event_name == 'push' && github.ref == 'refs/heads/main' && contains(github.event.head_commit.message, '[release-package]')) || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'maintenance/parallel-release-ci'))) || ((github.event_name == 'pull_request' && (github.head_ref == 'research/python-api' || github.head_ref == 'release/prepare-v030-source')) || (env.SCIENCE_SUITE == 'full' && github.ref == 'refs/heads/main'))
+        if: ${{ !(github.event_name == 'workflow_dispatch' && (inputs.suite == 'full' || inputs.suite == 'wheels' || inputs.suite == 'wheel-relink') || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'maintenance/python-wheel-admission')) && (((needs.core.outputs.python_contract == 'true' && env.SCIENCE_SUITE == 'fast') || ((github.event_name == 'push' && github.ref == 'refs/heads/main' && contains(github.event.head_commit.message, '[release-package]')) || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'maintenance/parallel-release-ci'))) || ((github.event_name == 'pull_request' && (github.head_ref == 'research/python-api' || github.head_ref == 'release/prepare-v030-source')) || (env.SCIENCE_SUITE == 'full' && github.ref == 'refs/heads/main'))) }}
         shell: bash
         run: |
           set -euo pipefail
@@ -421,7 +413,7 @@ jobs:
           python scripts/python_package_candidate.py --wheel "$RUNNER_TEMP"/rawmocs-rebuilt/*.whl --platform linux_x86_64 --out .release-evidence/python/rebuilt-package-candidate.json
           cp .release-evidence/python/{source-inventory,package-candidate,rebuilt-package-candidate}.json .release-evidence/python-source-release/
       - name: Archive Python packaging evidence
-        if: always() && (((needs.core.outputs.python_contract == 'true' && env.SCIENCE_SUITE == 'fast') || ((github.event_name == 'push' && github.ref == 'refs/heads/main' && contains(github.event.head_commit.message, '[release-package]')) || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'maintenance/parallel-release-ci'))) || ((github.event_name == 'pull_request' && (github.head_ref == 'research/python-api' || github.head_ref == 'release/prepare-v030-source')) || (env.SCIENCE_SUITE == 'full' && github.ref == 'refs/heads/main')))
+        if: ${{ always() && !(github.event_name == 'workflow_dispatch' && (inputs.suite == 'full' || inputs.suite == 'wheels' || inputs.suite == 'wheel-relink') || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'maintenance/python-wheel-admission')) && ((((needs.core.outputs.python_contract == 'true' && env.SCIENCE_SUITE == 'fast') || ((github.event_name == 'push' && github.ref == 'refs/heads/main' && contains(github.event.head_commit.message, '[release-package]')) || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'maintenance/parallel-release-ci'))) || ((github.event_name == 'pull_request' && (github.head_ref == 'research/python-api' || github.head_ref == 'release/prepare-v030-source')) || (env.SCIENCE_SUITE == 'full' && github.ref == 'refs/heads/main')))) }}
         uses: actions/upload-artifact@v4
         with:
           name: rawmocs-python-packaging

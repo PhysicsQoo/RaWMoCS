@@ -103,12 +103,30 @@ class ManualLongCI(unittest.TestCase):
                  "(github.event_name == 'pull_request' && "
                  "github.event.pull_request.head.repo.full_name == github.repository && "
                  "github.head_ref == 'maintenance/python-wheel-admission')")
-        for name in ("python-portability", "python-manylinux"):
-            self.assertEqual(self.job_guard("rust-science.yml", name), guard)
+        self.assertEqual(self.job_guard("rust-science.yml", "python-portability"), guard)
+        self.assertEqual(self.job_guard("rust-science.yml", "python-manylinux"),
+                         guard.replace("inputs.suite == 'wheels')", "inputs.suite == 'wheels' || inputs.suite == 'wheel-relink')"))
         source = (self.root / "rust-science.yml").read_text()
         self.assertIn("os: [macos-15, macos-15-intel]", source)
         self.assertIn("path: ${{ runner.temp }}/rawmocs-platform/", source)
         self.assertIn("${{ runner.temp }}/manylinux-evidence/*.whl", source)
+
+    def test_wheel_modes_do_not_repeat_native_or_relink(self):
+        source = (self.root / "rust-science.yml").read_text()
+        core, rest = source.split("\n  a0-science:\n", 1)
+        for suite in ("wheels", "wheel-contract", "wheel-relink"):
+            self.assertIn("inputs.suite != '" + suite + "'", core)
+        self.assertIn("python3 scripts/test_wheel_release.py", core)
+        linux = source.split("\n  python-manylinux:\n", 1)[1].split("\n  python-wheel-consumer:\n", 1)[0]
+        self.assertIn("inputs.suite == 'wheel-relink' && '[", linux)
+        self.assertIn('== workflow_dispatch && "${{ inputs.suite }}" == wheel-relink', linux)
+        self.assertNotIn("== pull_request &&", linux)
+        mac = source.split("\n  python-portability:\n", 1)[1].split("\n  python-manylinux:\n", 1)[0]
+        self.assertNotIn("Swatinem/rust-cache", mac)
+        for name in ("Prototype Python native wheel and API contract", "Archive Python packaging evidence"):
+            guard = source.split("- name: " + name + "\n", 1)[1].splitlines()[0]
+            self.assertIn("!(github.event_name == 'workflow_dispatch'", guard)
+            self.assertIn("maintenance/python-wheel-admission", guard)
 
     def test_wheel_consumer_reuses_same_run_artifacts(self):
         source = (self.root / "rust-science.yml").read_text()

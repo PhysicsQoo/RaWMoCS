@@ -171,7 +171,7 @@ jobs:
           python -m pip install maturin==1.8.3
           test -f crates/rawmocs-python/Cargo.lock
           git show HEAD:crates/rawmocs-python/Cargo.lock | cmp - crates/rawmocs-python/Cargo.lock
-          maturin build --locked --release --interpreter python --out "$RUNNER_TEMP/rawmocs-platform"
+          python scripts/wheel_source/wheel_source.py candidate "$GITHUB_WORKSPACE" "$RUNNER_TEMP/rawmocs-platform"
           python -m venv "$RUNNER_TEMP/rawmocs-platform-env"
           source "$RUNNER_TEMP/rawmocs-platform-env/bin/activate"
           python -m pip install --no-index "$RUNNER_TEMP"/rawmocs-platform/*.whl
@@ -230,7 +230,7 @@ jobs:
             curl --proto "=https" --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain 1.100.1
             python -m pip install maturin==1.8.3 auditwheel==6.8.2
             git show HEAD:crates/rawmocs-python/Cargo.lock | cmp - crates/rawmocs-python/Cargo.lock
-            maturin build --locked --release --interpreter python --compatibility manylinux_2_28 --out /out
+            python scripts/wheel_source/wheel_source.py candidate /tmp/source /out --compatibility manylinux_2_28
             auditwheel show /out/*.whl | tee /out/auditwheel.txt
             (python -VV; rustc -Vv; uname -m; python -m pip freeze) > /out/build-environment.txt
             cargo metadata --locked --manifest-path crates/rawmocs-python/Cargo.toml --format-version 1 > /out/cargo-metadata.json
@@ -247,6 +247,7 @@ jobs:
           name: rawmocs-manylinux-${{ matrix.arch }}
           path: |
             ${{ runner.temp }}/manylinux-evidence/*.whl
+            ${{ runner.temp }}/manylinux-evidence/*-wheel-source.tar.gz
             ${{ runner.temp }}/manylinux-evidence/*.json
             ${{ runner.temp }}/manylinux-evidence/*.txt
             ${{ runner.temp }}/manylinux-evidence/*.log
@@ -302,7 +303,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          image=python:3.12-slim-bookworm
+          image=python:3.12-slim-bookworm@sha256:44cf1793efa7c7a476bb0f2cff81443f4a072c90c1cb127e2924933daa3e8c64
           docker pull "$image"
           docker image inspect "$image" > "$RUNNER_TEMP/wheel-consumer/runtime-image.json"
           docker run --rm --network none \

@@ -158,43 +158,10 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - uses: dtolnay/rust-toolchain@master
+      - name: Build native macOS wheel
+        uses: ./.github/actions/wheel-macos
         with:
-          toolchain: '1.100.1'
-          components: rust-src
-      - uses: actions/setup-python@v5
-        with:
-          python-version: '3.12'
-      - name: Build and test native platform wheel
-        shell: bash
-        run: |
-          set -euo pipefail
-          python -m pip install maturin==1.8.3
-          test -f crates/rawmocs-python/Cargo.lock
-          git show HEAD:crates/rawmocs-python/Cargo.lock | cmp - crates/rawmocs-python/Cargo.lock
-          python scripts/wheel_source/wheel_source.py candidate "$GITHUB_WORKSPACE" "$RUNNER_TEMP/rawmocs-platform"
-          python -m venv "$RUNNER_TEMP/rawmocs-platform-env"
-          source "$RUNNER_TEMP/rawmocs-platform-env/bin/activate"
-          python -m pip install --no-index "$RUNNER_TEMP"/rawmocs-platform/*.whl
-          (
-            cd "$RUNNER_TEMP"
-            python -I -m unittest discover -s "$GITHUB_WORKSPACE/python/tests" -v
-          ) 2>&1 | tee "$RUNNER_TEMP/rawmocs-platform/contract.log"
-          arch=$(uname -m)
-          platform="macosx_[0-9]+_[0-9]+_$arch"
-          shasum -a 256 "$RUNNER_TEMP"/rawmocs-platform/*.whl > "$RUNNER_TEMP/rawmocs-platform/wheel.sha256"
-          cargo metadata --locked --manifest-path crates/rawmocs-python/Cargo.toml --format-version 1 > "$RUNNER_TEMP/rawmocs-platform/cargo-metadata.json"
-          (python -VV; rustc -Vv; sw_vers; uname -m) > "$RUNNER_TEMP/rawmocs-platform/build-environment.txt"
-          unzip -q "$RUNNER_TEMP"/rawmocs-platform/*.whl -d "$RUNNER_TEMP/wheel-inspect"
-          find "$RUNNER_TEMP/wheel-inspect" -type f -name '*.so' -exec otool -L {} \; > "$RUNNER_TEMP/rawmocs-platform/native-linkage.txt"
-          find "$RUNNER_TEMP/wheel-inspect" -type f -name '*.so' -exec otool -l {} \; > "$RUNNER_TEMP/rawmocs-platform/native-load-commands.txt"
-          test -s "$RUNNER_TEMP/rawmocs-platform/native-linkage.txt"
-          python scripts/python_package_candidate.py --wheel "$RUNNER_TEMP"/rawmocs-platform/*.whl --platform "$platform" --out "$RUNNER_TEMP/rawmocs-platform/package-candidate.json"
-      - uses: actions/upload-artifact@v4
-        with:
-          name: rawmocs-python-${{ matrix.os }}
-          path: ${{ runner.temp }}/rawmocs-platform/
-          if-no-files-found: error
+          os: ${{ matrix.os }}
 
   python-manylinux:
     if: github.event_name == 'workflow_dispatch' && (inputs.suite == 'full' || inputs.suite == 'wheels' || inputs.suite == 'wheel-relink') || (github.event_name == 'pull_request' && github.event.action == 'labeled' && github.event.label.name == 'ci-wheel-full' && github.event.pull_request.head.repo.full_name == github.repository)
@@ -208,50 +175,12 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - name: Build manylinux candidate and inspect dependencies
-        shell: bash
-        run: |
-          set -euo pipefail
-          mkdir -p "$RUNNER_TEMP/manylinux-evidence"
-          docker pull ${{ matrix.image }}
-          docker image inspect ${{ matrix.image }} > "$RUNNER_TEMP/manylinux-evidence/container-image.json"
-          docker run --rm -e GITHUB_SHA -v "$GITHUB_WORKSPACE:/io:ro" -v "$RUNNER_TEMP/manylinux-evidence:/out" ${{ matrix.image }} bash -euxc '
-            set -euo pipefail
-            cp -a /io /tmp/source
-            cd /tmp/source
-            git config --global --add safe.directory /tmp/source
-            test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
-            export PATH=/opt/python/cp312-cp312/bin:$HOME/.cargo/bin:$PATH
-            curl --proto "=https" --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain 1.100.1 --component rust-src
-            python -m pip install maturin==1.8.3 auditwheel==6.8.2
-            git show HEAD:crates/rawmocs-python/Cargo.lock | cmp - crates/rawmocs-python/Cargo.lock
-            python scripts/wheel_source/wheel_source.py candidate /tmp/source /out --compatibility manylinux_2_28
-            auditwheel show /out/*.whl | tee /out/auditwheel.txt
-            (python -VV; rustc -Vv; uname -m; python -m pip freeze) > /out/build-environment.txt
-            cargo metadata --locked --manifest-path crates/rawmocs-python/Cargo.toml --format-version 1 > /out/cargo-metadata.json
-            python -m venv /tmp/installed
-            /tmp/installed/bin/python -m pip install --no-index /out/*.whl
-            cd /tmp
-            /tmp/installed/bin/python -I -m unittest discover -s /tmp/source/python/tests -v 2>&1 | tee /out/contract.log
-            sha256sum /out/*.whl > /out/wheel.sha256
-            python /tmp/source/scripts/python_package_candidate.py --wheel /out/*.whl --platform manylinux_2_28_${{ matrix.arch }} --out /out/package-candidate.json
-            if [[ "${{ matrix.arch }}" == x86_64 && "${{ github.event_name }}" == workflow_dispatch && "${{ inputs.suite }}" == wheel-relink ]]; then
-              python /tmp/source/scripts/wheel_source/relink_witness.py /out /tmp/source "$GITHUB_SHA" /out/relink-evidence
-            fi
-          '
-      - uses: actions/upload-artifact@v4
-        if: always()
+      - name: Build native manylinux wheel
+        uses: ./.github/actions/wheel-linux
         with:
-          name: rawmocs-manylinux-${{ matrix.arch }}
-          path: |
-            ${{ runner.temp }}/manylinux-evidence/*.whl
-            ${{ runner.temp }}/manylinux-evidence/*-wheel-source.tar.gz
-            ${{ runner.temp }}/manylinux-evidence/*.json
-            ${{ runner.temp }}/manylinux-evidence/*.txt
-            ${{ runner.temp }}/manylinux-evidence/*.log
-            ${{ runner.temp }}/manylinux-evidence/*.sha256
-            ${{ runner.temp }}/manylinux-evidence/relink-evidence/
-          if-no-files-found: error
+          arch: ${{ matrix.arch }}
+          image: ${{ matrix.image }}
+          relink: ${{ github.event_name == 'workflow_dispatch' && inputs.suite == 'wheel-relink' }}
 
   python-wheel-consumer:
     needs: [python-portability, python-manylinux]
@@ -282,66 +211,12 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - uses: actions/setup-python@v5
+      - name: Verify and install exact wheel
+        uses: ./.github/actions/wheel-consumer
         with:
-          python-version: '3.12'
-      - uses: actions/download-artifact@v4
-        with:
-          name: ${{ matrix.artifact }}
-          path: ${{ runner.temp }}/wheel-input
-      - name: Verify exact candidate identity before independent installation
-        shell: bash
-        run: |
-          set -euo pipefail
-          test "$(uname -m)" = "${{ matrix.arch }}"
-          mkdir -p "$RUNNER_TEMP/wheel-consumer"
-          python scripts/python_package_candidate.py --wheel "$RUNNER_TEMP"/wheel-input/*.whl --platform "${{ matrix.platform }}" --out "$RUNNER_TEMP/wheel-consumer/package-candidate.json"
-          cmp "$RUNNER_TEMP/wheel-input/package-candidate.json" "$RUNNER_TEMP/wheel-consumer/package-candidate.json"
-          python scripts/wheel_source/verify.py "$RUNNER_TEMP/wheel-input" "$GITHUB_WORKSPACE" "$GITHUB_SHA" "${{ matrix.platform }}" "$RUNNER_TEMP/wheel-consumer/wheel-source-review.json"
-      - name: Install downloaded Linux wheel in compiler-free network-disabled runtime
-        if: runner.os == 'Linux'
-        shell: bash
-        run: |
-          set -euo pipefail
-          image=python:3.12-slim-bookworm@sha256:44cf1793efa7c7a476bb0f2cff81443f4a072c90c1cb127e2924933daa3e8c64
-          docker pull "$image"
-          docker image inspect "$image" > "$RUNNER_TEMP/wheel-consumer/runtime-image.json"
-          docker run --rm --network none \
-            -v "$RUNNER_TEMP/wheel-input:/wheels:ro" \
-            -v "$GITHUB_WORKSPACE/python/tests:/tests:ro" \
-            "$image" sh -ec '
-              for tool in cargo rustc cc gcc make; do
-                if command -v "$tool"; then exit 1; fi
-              done
-              python -VV
-              uname -m
-              python -m venv /tmp/consumer
-              /tmp/consumer/bin/python -m pip install --no-index --no-deps --only-binary=:all: /wheels/*.whl
-              cd /tmp
-              /tmp/consumer/bin/python -I -c "import rawmocs; print(rawmocs.__file__, rawmocs.__version__)"
-              /tmp/consumer/bin/python -I -m unittest discover -s /tests -v
-            ' 2>&1 | tee "$RUNNER_TEMP/wheel-consumer/contract.log"
-      - name: Install downloaded macOS wheel in fresh runner without build steps
-        if: runner.os == 'macOS'
-        shell: bash
-        run: |
-          set -euo pipefail
-          python -m venv "$RUNNER_TEMP/wheel-consumer-env"
-          py="$RUNNER_TEMP/wheel-consumer-env/bin/python"
-          unset DYLD_LIBRARY_PATH DYLD_FALLBACK_LIBRARY_PATH PYTHONPATH PYTHONHOME RAWMOCS_TEST_CLI
-          (
-            cd "$RUNNER_TEMP"
-            "$py" -VV
-            sw_vers
-            "$py" -m pip install --no-index --no-deps --only-binary=:all: wheel-input/*.whl
-            "$py" -I -c "import rawmocs; print(rawmocs.__file__, rawmocs.__version__)"
-            "$py" -I -m unittest discover -s "$GITHUB_WORKSPACE/python/tests" -v
-          ) 2>&1 | tee "$RUNNER_TEMP/wheel-consumer/contract.log"
-      - uses: actions/upload-artifact@v4
-        with:
-          name: ${{ matrix.artifact }}-consumer
-          path: ${{ runner.temp }}/wheel-consumer/
-          if-no-files-found: error
+          arch: ${{ matrix.arch }}
+          artifact: ${{ matrix.artifact }}
+          platform: ${{ matrix.platform }}
 
   release-cli:
     name: First release CLI and source-locked transfer gate

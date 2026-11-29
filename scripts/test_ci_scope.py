@@ -121,8 +121,9 @@ class ManualLongCI(unittest.TestCase):
                          guard.replace("inputs.suite == 'wheels')", "inputs.suite == 'wheels' || inputs.suite == 'wheel-relink')"))
         source = (self.root / "rust-science.yml").read_text()
         self.assertIn("os: [macos-15, macos-15-intel]", source)
-        self.assertIn("path: ${{ runner.temp }}/rawmocs-platform/", source)
-        self.assertIn("${{ runner.temp }}/manylinux-evidence/*.whl", source)
+        actions = self.root.parent / "actions"
+        self.assertIn("path: ${{ runner.temp }}/rawmocs-platform/", (actions / "wheel-macos/action.yml").read_text())
+        self.assertIn("${{ runner.temp }}/manylinux-evidence/*.whl", (actions / "wheel-linux/action.yml").read_text())
 
     def test_wheel_modes_do_not_repeat_native_or_relink(self):
         source = (self.root / "rust-science.yml").read_text()
@@ -135,8 +136,9 @@ class ManualLongCI(unittest.TestCase):
         self.assertNotIn("github.head_ref == 'maintenance/python-wheel-admission'", source)
         linux = source.split("\n  python-manylinux:\n", 1)[1].split("\n  python-wheel-consumer:\n", 1)[0]
         self.assertIn("inputs.suite == 'wheel-relink' && '[", linux)
-        self.assertIn('== workflow_dispatch && "${{ inputs.suite }}" == wheel-relink', linux)
-        self.assertNotIn("== pull_request &&", linux)
+        self.assertIn("relink: ${{ github.event_name == 'workflow_dispatch' && inputs.suite == 'wheel-relink' }}", linux)
+        action = (self.root.parent / "actions/wheel-linux/action.yml").read_text()
+        self.assertIn('== x86_64 && "${{ inputs.relink }}" == true', action)
         mac = source.split("\n  python-portability:\n", 1)[1].split("\n  python-manylinux:\n", 1)[0]
         self.assertNotIn("Swatinem/rust-cache", mac)
         for name in ("Prototype Python native wheel and API contract", "Archive Python packaging evidence"):
@@ -150,6 +152,9 @@ class ManualLongCI(unittest.TestCase):
         consumer = source.split("\n  python-wheel-consumer:\n", 1)[1].split("\n  release-cli:\n", 1)[0]
         self.assertIn("needs: [python-portability, python-manylinux]", consumer)
         self.assertIn("needs.python-portability.result == 'success' && needs.python-manylinux.result == 'success'", consumer)
+        self.assertIn("uses: ./.github/actions/wheel-consumer", consumer)
+        self.assertEqual(consumer.count("artifact: rawmocs-"), 4)
+        consumer = (self.root.parent / "actions/wheel-consumer/action.yml").read_text()
         self.assertIn("actions/download-artifact@v4", consumer)
         self.assertIn("cmp \"$RUNNER_TEMP/wheel-input/package-candidate.json\"", consumer)
         self.assertIn("--network none", consumer)
@@ -157,8 +162,16 @@ class ManualLongCI(unittest.TestCase):
         self.assertNotIn("maturin build", consumer)
         self.assertNotIn("cargo build", consumer)
         self.assertNotIn("rust-toolchain", consumer)
-        self.assertEqual(consumer.count("artifact: rawmocs-"), 4)
         self.assertIn("scripts/wheel_source/verify.py", consumer)
+
+    def test_stable_uses_same_wheel_actions(self):
+        stable = (self.root / "stable-package-admission.yml").read_text()
+        routine = (self.root / "rust-science.yml").read_text()
+        for action in ("wheel-macos", "wheel-linux", "wheel-consumer"):
+            self.assertEqual(stable.count("uses: ./.github/actions/" + action), 1)
+            self.assertEqual(routine.count("uses: ./.github/actions/" + action), 1)
+        self.assertIn("needs: [crate, source, wasm, python-portability, python-manylinux, python-wheel-consumer]", stable)
+        self.assertIn("relink: ${{ matrix.arch == 'x86_64' }}", stable)
 
     def test_wasm_full_admission_not_routine_push(self):
         guard = self.job_guard('rust-science.yml', 'wasm-contract')

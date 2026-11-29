@@ -110,6 +110,20 @@ class ManualLongCI(unittest.TestCase):
         self.assertIn("path: ${{ runner.temp }}/rawmocs-platform/", source)
         self.assertIn("${{ runner.temp }}/manylinux-evidence/*.whl", source)
 
+    def test_wheel_consumer_reuses_same_run_artifacts(self):
+        source = (self.root / "rust-science.yml").read_text()
+        consumer = source.split("\n  python-wheel-consumer:\n", 1)[1].split("\n  release-cli:\n", 1)[0]
+        self.assertIn("needs: [python-portability, python-manylinux]", consumer)
+        self.assertIn("needs.python-portability.result == 'success' && needs.python-manylinux.result == 'success'", consumer)
+        self.assertIn("actions/download-artifact@v4", consumer)
+        self.assertIn("cmp \"$RUNNER_TEMP/wheel-input/package-candidate.json\"", consumer)
+        self.assertIn("--network none", consumer)
+        self.assertEqual(consumer.count("--no-index --no-deps --only-binary=:all:"), 2)
+        self.assertNotIn("maturin build", consumer)
+        self.assertNotIn("cargo build", consumer)
+        self.assertNotIn("rust-toolchain", consumer)
+        self.assertEqual(consumer.count("artifact: rawmocs-"), 4)
+
     def test_wasm_full_admission_not_routine_push(self):
         guard = self.job_guard('rust-science.yml', 'wasm-contract')
         self.assertIn("github.event_name == 'workflow_dispatch' && inputs.suite == 'wasm'", guard)

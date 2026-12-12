@@ -350,6 +350,14 @@ struct LocalPolicy {
     stop_at_bit_cap: bool,
 }
 
+#[derive(Default)]
+struct IsolatedAndFactors {
+    used: Vec<bool>,
+    gone: Vec<bool>,
+    factors: Vec<Factor<R>>,
+    work: usize,
+}
+
 // Exact opt-in lowering of an isolated, fully defined weighted helper.
 // Under z <-> AND(l_1..l_k), every parent assignment has precisely one z.
 // Replace z by its existing literal weight evaluated at that value.
@@ -359,9 +367,9 @@ fn isolated_and_factors(
     scopes: &[Vec<usize>],
     initial: usize,
     d: Control<'_>,
-) -> Result<(Vec<bool>, Vec<bool>, Vec<Factor<R>>, usize), String> {
+) -> Result<IsolatedAndFactors, String> {
     if !cfg!(feature = "isolated-and-research") {
-        return Ok((Vec::new(), Vec::new(), Vec::new(), 0));
+        return Ok(IsolatedAndFactors::default());
     }
     let mut used = vec![false; p.clauses.len()];
     let mut gone = vec![false; p.n + 1];
@@ -452,7 +460,12 @@ fn isolated_and_factors(
         gone[z] = true;
         work += n;
     }
-    Ok((used, gone, output, work))
+    Ok(IsolatedAndFactors {
+        used,
+        gone,
+        factors: output,
+        work,
+    })
 }
 
 fn local_frontier_diagnostic<const PROFILE: bool, const ADJ: bool>(
@@ -522,7 +535,12 @@ fn local_frontier_diagnostic<const PROFILE: bool, const ADJ: bool>(
             }
             Ok(())
         };
-    let (used, gone, isolated, fold_work) = isolated_and_factors(p, &weights, &scopes, initial, d)?;
+    let IsolatedAndFactors {
+        used,
+        gone,
+        factors: isolated,
+        work: fold_work,
+    } = isolated_and_factors(p, &weights, &scopes, initial, d)?;
     if cfg!(feature = "isolated-and-research") && diagnostics.legacy_stderr {
         eprintln!(
             "PREJOIN_ISOLATED_AND count={} cells={fold_work}",
@@ -1704,7 +1722,12 @@ mod tests {
                 (Rational::from(2), Rational::from(3)),
                 (Rational::from(-7), Rational::from(5)),
             ];
-            let (used, gone, fs, work) = isolated_and_factors(
+            let IsolatedAndFactors {
+                used,
+                gone,
+                factors: fs,
+                work,
+            } = isolated_and_factors(
                 &p,
                 &weights,
                 &scopes,

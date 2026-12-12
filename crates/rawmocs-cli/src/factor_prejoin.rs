@@ -350,7 +350,7 @@ struct LocalPolicy {
     stop_at_bit_cap: bool,
 }
 
-#[derive(Default)]
+#[cfg(feature = "isolated-and-research")]
 struct IsolatedAndFactors {
     used: Vec<bool>,
     gone: Vec<bool>,
@@ -361,6 +361,7 @@ struct IsolatedAndFactors {
 // Exact opt-in lowering of an isolated, fully defined weighted helper.
 // Under z <-> AND(l_1..l_k), every parent assignment has precisely one z.
 // Replace z by its existing literal weight evaluated at that value.
+#[cfg(feature = "isolated-and-research")]
 fn isolated_and_factors(
     p: &Problem,
     weights: &[[R; 2]],
@@ -368,9 +369,6 @@ fn isolated_and_factors(
     initial: usize,
     d: Control<'_>,
 ) -> Result<IsolatedAndFactors, String> {
-    if !cfg!(feature = "isolated-and-research") {
-        return Ok(IsolatedAndFactors::default());
-    }
     let mut used = vec![false; p.clauses.len()];
     let mut gone = vec![false; p.n + 1];
     let mut output = Vec::new();
@@ -535,25 +533,30 @@ fn local_frontier_diagnostic<const PROFILE: bool, const ADJ: bool>(
             }
             Ok(())
         };
+    #[cfg(feature = "isolated-and-research")]
     let IsolatedAndFactors {
         used,
         gone,
         factors: isolated,
         work: fold_work,
     } = isolated_and_factors(p, &weights, &scopes, initial, d)?;
-    if cfg!(feature = "isolated-and-research") && diagnostics.legacy_stderr {
+    #[cfg(feature = "isolated-and-research")]
+    if diagnostics.legacy_stderr {
         eprintln!(
             "PREJOIN_ISOLATED_AND count={} cells={fold_work}",
             isolated.len()
         );
     }
+    #[cfg(feature = "isolated-and-research")]
     for f in isolated {
         insert(&mut fs, &mut scalar, f)?;
     }
-    for (j, (c, scope)) in p.clauses.iter().zip(scopes).enumerate() {
-        if used.get(j).copied().unwrap_or(false) {
-            continue;
-        }
+    let clauses = p.clauses.iter().zip(scopes);
+    #[cfg(feature = "isolated-and-research")]
+    let clauses = clauses
+        .enumerate()
+        .filter_map(|(j, pair)| (!used[j]).then_some(pair));
+    for (c, scope) in clauses {
         deadline(d)?;
         let values = (0..1usize << scope.len())
             .map(|m| {
@@ -568,7 +571,8 @@ fn local_frontier_diagnostic<const PROFILE: bool, const ADJ: bool>(
         insert(&mut fs, &mut scalar, Factor { scope, values })?;
     }
     for (i, [a, b]) in weights.into_iter().enumerate() {
-        if gone.get(i + 1).copied().unwrap_or(false) {
+        #[cfg(feature = "isolated-and-research")]
+        if gone[i + 1] {
             continue;
         }
         insert(
@@ -581,9 +585,12 @@ fn local_frontier_diagnostic<const PROFILE: bool, const ADJ: bool>(
         )?;
     }
     tick(&mut phase, &mut times[0]);
-    let mut nodes: Scope = (1..=p.n)
-        .filter(|&u| !gone.get(u).copied().unwrap_or(false))
-        .collect();
+    let indexed_nodes = 1..=p.n;
+    #[cfg(feature = "isolated-and-research")]
+    let indexed_nodes = indexed_nodes.filter(|&u| !gone[u]);
+    let mut nodes: Scope = indexed_nodes.collect();
+    #[cfg(not(feature = "isolated-and-research"))]
+    let fold_work = 0;
     let mut cost = Cost {
         work: fold_work,
         peak: initial + fold_work,

@@ -24,6 +24,7 @@ path = "tests/native_stdio.rs"
 harness = false
 
 [features]
+isolated-and-research = []
 m1-last-use-reuse = []
 m2-buffer-reuse = ["m1-last-use-reuse"]
 cache-cost-profile = []

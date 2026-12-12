@@ -7,6 +7,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 mod factor_prejoin;
 mod general;
+#[cfg(feature = "experimental-add-evaluation")]
+pub mod experimental_add;
 
 /// One-shot cooperative cancellation flag. A fresh token is required for
 /// an independent request. Sharing a token intentionally cancels all users.

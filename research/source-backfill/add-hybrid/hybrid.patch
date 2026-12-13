@@ -1,0 +1,125 @@
+--- a/src/factor_prejoin.rs
++++ b/src/factor_prejoin.rs
+@@ -2148,7 +2148,7 @@
+     }
+ }
+ fn total_add_leaf(a:&mut ACircuit, inputs:&[usize], s:usize, cuts:&[usize], m:usize, plan:&Plan, d:Control<'_>,
+-                  trace:bool)->Result<(Cell<R>,u128,u128),String>{
++                  trace:bool,bits:u32)->Result<(Cell<R>,u128,u128),String>{
+     let start=Instant::now();
+     let mut rcache=BTreeMap::new();
+     let mut active=BTreeMap::<usize,usize>::new();
+@@ -2166,7 +2166,9 @@
+     let restrict_ns=start.elapsed().as_nanos();
+     drop(rcache);
+     let exec=Instant::now();
+-    let identity=a.leaf(Some(one()))?;
++    let mut identity=a.leaf(Some(one()))?;
++    let can_gc=std::env::var_os("PILOT_FULL_ADD_GC").is_some();
++    let hybrid=std::env::var_os("PILOT_FULL_ADD_HYBRID").is_some();
+     let mut max_live=0;
+     let mut max_live_leaves=0;
+     let mut max_apply=0;
+@@ -2176,6 +2178,25 @@
+     for (step,op) in plan.ops.iter().enumerate(){
+         if Instant::now()>=d.deadline{return Err("prejoin deadline".into());}
+         if op.out.len()>WIDTH{return Err("execution cap".into());}
++        // Predeclared hybrid pilot policy: use exact ADD at narrow scopes,
++        // then make one bounded conversion before the first larger join.
++        if hybrid && op.out.len()>12 {
++            let (v,convert_ns,dense_ns,cells)=dense_suffix(a,&active,scalar,plan,step,bits,d)?;
++            let execute_ns=exec.elapsed().as_nanos();
++            eprintln!("PILOT_ADD_HYBRID leaf={m} add_steps={step} add_pivots={pivots} switch_width={} dense_steps={} converted_cells={cells} convert_ns={convert_ns} dense_ns={dense_ns} total_ns={execute_ns} max_live_after_op={max_live} apply_cache_peak={max_apply}",op.out.len(),plan.ops.len()-step);
++            return Ok((v,restrict_ns,execute_ns));
++        }
++        if can_gc && (a.t.len()>14500 || a.apply.len()>29000 || a.addends.len()>29000){
++            let mut roots:Vec<_>=active.values().copied().chain([scalar,identity]).collect();
++            let before=a.t.len();
++            let (l,n)=a.reachable(roots.iter().copied());
++            if before.saturating_add(l+n)>24000{return Err("ADD GC allocation cap".into());}
++            let gc=Instant::now();
++            a.compact_roots(&mut roots)?;
++            for (n,r) in active.values_mut().zip(roots.iter()){*n=*r;}
++            scalar=roots[roots.len()-2];identity=roots[roots.len()-1];
++            eprintln!("PILOT_ADD_GC leaf={m} step={step} before={before} after={} ns={}",a.t.len(),gc.elapsed().as_nanos());
++        }
+         let mut root=identity;
+         // Recursive Apply stays bounded by the existing research guards.
+         let branch_before=a.products;
+@@ -2204,6 +2225,67 @@
+     Ok((a.sum_value(scalar)?,restrict_ns,execute_ns))
+ }
+ 
++impl ACircuit {
++    // Rebuild only graph nodes reachable from the exact current factors/scalar.
++    // Apply/Sum caches are dispensable; eviction does not affect semantics.
++    fn compact_roots(&mut self, roots:&mut [usize])->Result<(),String>{
++        fn copy(old:&ACircuit,new:&mut ACircuit,i:usize,map:&mut BTreeMap<usize,usize>)->Result<usize,String>{
++            if let Some(&z)=map.get(&i){return Ok(z);}
++            let z=match &old.t[i]{
++                ACell::Leaf(c)=>new.leaf(c.clone())?,
++                ACell::Branch(v,l,r)=>{let a=copy(old,new,*l,map)?;let b=copy(old,new,*r,map)?;new.branch(*v,a,b)?},
++            };
++            map.insert(i,z);Ok(z)
++        }
++        let mut new=ACircuit{t:vec![],leaf:BTreeMap::new(),branch:BTreeMap::new(),apply:BTreeMap::new(),
++            addends:BTreeMap::new(),products:self.products,sums:self.sums,until:self.until};
++        let mut map=BTreeMap::new();
++        for r in roots {*r=copy(self,&mut new,*r,&mut map)?;}
++        *self=new;Ok(())
++    }
++    fn dense_factor(&self,i:usize,budget:usize,d:Control<'_>)->Result<Factor<R>,String>{
++        let mut scopes=Scope::new();
++        let mut seen=BTreeSet::new();let mut todo=vec![i];
++        while let Some(q)=todo.pop() {if !seen.insert(q){continue;}
++            if let ACell::Branch(v,a,b)=self.t[q]{scopes.insert(v);todo.push(a);todo.push(b);}
++        }
++        let scope:Vec<_>=scopes.into_iter().collect();
++        if scope.len()>WIDTH || (1usize<<scope.len())>budget{return Err("ADD dense conversion cap".into());}
++        let mut values=Vec::with_capacity(1usize<<scope.len());
++        for a in 0usize..1usize<<scope.len(){
++            if a%4096==0{deadline(d)?;}
++            values.push(self.value(i,a,&scope)?.clone());
++        }
++        Ok(Factor{scope,values})
++    }
++}
++fn dense_suffix(a:&ACircuit, active:&BTreeMap<usize,usize>, scalar:usize, plan:&Plan,
++                start:usize, bits:u32,d:Control<'_>)
++                ->Result<(Cell<R>,u128,u128,usize),String>{
++    let start_t=Instant::now();
++    let mut fs=Vec::new();let mut cells=0;let mut remap=BTreeMap::new();
++    for (&old,&root) in active{
++        let f=a.dense_factor(root,LIVE.saturating_sub(plan.extra+cells+a.t.len()),d)?;
++        cells+=f.values.len();
++        remap.insert(old,fs.len());fs.push(f);
++    }
++    let s=a.sum_value(scalar)?;
++    let mut next=fs.len();let mut ops=Vec::new();
++    for op in &plan.ops[start..] {
++        let ids=op.ids.iter().map(|id|remap.remove(id).ok_or("ADD suffix scope owner")).collect::<Result<Vec<_>,_>>()?;
++        remap.insert(op.dst,next);ops.push(Op{ids,dst:next,out:op.out.clone(),pivot:op.pivot});
++        next+=1;
++    }
++    let convert_ns=start_t.elapsed().as_nanos();
++    let solve=Instant::now();
++    let suffix=Plan{ops,cost:plan.cost.clone(),extra:plan.extra};
++    let v=execute_diagnostic(fs,s,&suffix,bits,d,&mut SolveDiagnostics::legacy())?;
++    let exec_ns=solve.elapsed().as_nanos();
++    let out=match v {Some(z)=>Some((z.re.to_rational().ok_or("ADD hybrid nonfinite real")?,
++                                  z.im.to_rational().ok_or("ADD hybrid nonfinite imag")?)),None=>None};
++    Ok((out,convert_ns,exec_ns,cells))
++}
++
+ pub(crate) fn solve_diagnostic(
+     p: &Problem,
+     raw: &str,
+@@ -2282,7 +2364,7 @@
+             let lift_ns=lift.elapsed().as_nanos();
+             eprintln!("PILOT_FULL_ADD_LIFT leaf={m} ns={lift_ns} init_allocated={} init_leaves={} init_decisions={}",a.t.len(),a.leaf.len(),a.branch.len());
+             let do_trace=std::env::var_os("PILOT_FULL_ADD_TRACE").is_some();
+-            let (count,r,e)=total_add_leaf(&mut a,&inputs,s,&cuts,m,plan,d,do_trace)?;
++            let (count,r,e)=total_add_leaf(&mut a,&inputs,s,&cuts,m,plan,d,do_trace,bits)?;
+             restrict_ns+=r;
+             execute_ns+=e+lift_ns;
+             exact=radd(exact,count)?;

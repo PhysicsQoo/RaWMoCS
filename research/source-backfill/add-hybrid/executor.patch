@@ -1,0 +1,135 @@
+--- a/src/factor_prejoin.rs
++++ b/src/factor_prejoin.rs
+@@ -2120,6 +2120,90 @@
+     Ok(())
+ }
+ 
++impl ACircuit {
++    fn restrict_bit(&mut self,i:usize,v:usize,b:bool,m:&mut BTreeMap<(usize,usize,bool),usize>)->Result<usize,String>{
++        if let Some(&r)=m.get(&(i,v,b)){return Ok(r);}
++        self.guard()?;
++        let k=self.top(i);
++        let r=if k<v{i}else{
++            let(a,c)=self.split(i,k);
++            if k==v {if b{c}else{a}} else {
++                let l=self.restrict_bit(a,v,b,m)?;
++                let h=self.restrict_bit(c,v,b,m)?;
++                self.branch(k,l,h)?
++            }
++        };
++        m.insert((i,v,b),r);
++        Ok(r)
++    }
++    fn sum_value(&self,i:usize)->Result<Cell<R>,String>{
++        match &self.t[i]{ACell::Leaf(x)=>Ok(x.clone()),_=>Err("ADD uneliminated live variable".into())}
++    }
++    fn reachable(&self, roots:impl IntoIterator<Item=usize>)->(usize,usize){
++        let mut seen=BTreeSet::new();let mut todo:Vec<_>=roots.into_iter().collect();let mut term=0;
++        while let Some(i)=todo.pop(){if !seen.insert(i){continue;}
++            match self.t[i]{ACell::Leaf(_)=>term+=1,ACell::Branch(_,lo,hi)=>{todo.push(lo);todo.push(hi);}}
++        }
++        (term,seen.len()-term)
++    }
++}
++fn total_add_leaf(a:&mut ACircuit, inputs:&[usize], s:usize, cuts:&[usize], m:usize, plan:&Plan, d:Control<'_>,
++                  trace:bool)->Result<(Cell<R>,u128,u128),String>{
++    let start=Instant::now();
++    let mut rcache=BTreeMap::new();
++    let mut active=BTreeMap::<usize,usize>::new();
++    let mut scalar=s;
++    let mut out_id=0;
++    for &src in inputs {
++        deadline(d)?;
++        let mut node=src;
++        for (j,&v) in cuts.iter().enumerate(){
++            node=a.restrict_bit(node,v,m&(1<<j)!=0,&mut rcache)?;
++        }
++        if a.top(node)==0 {scalar=a.binary(false,scalar,node)?;}
++        else {active.insert(out_id,node);out_id+=1;}
++    }
++    let restrict_ns=start.elapsed().as_nanos();
++    drop(rcache);
++    let exec=Instant::now();
++    let identity=a.leaf(Some(one()))?;
++    let mut max_live=0;
++    let mut max_live_leaves=0;
++    let mut max_apply=0;
++    let add_op_before=a.products+a.sums;
++    let mut factor_scope_max=0;
++    let mut pivots=0;
++    for (step,op) in plan.ops.iter().enumerate(){
++        if Instant::now()>=d.deadline{return Err("prejoin deadline".into());}
++        if op.out.len()>WIDTH{return Err("execution cap".into());}
++        let mut root=identity;
++        // Recursive Apply stays bounded by the existing research guards.
++        let branch_before=a.products;
++        let sum_before=a.sums;
++        for id in &op.ids {
++            let i=active.remove(id).ok_or("ADD execution factor owner")?;
++            root=a.binary(false,root,i)?;
++        }
++        if let Some(v)=op.pivot{root=a.sumout(root,v)?;pivots+=1;}
++        active.insert(op.dst,root);
++        factor_scope_max=factor_scope_max.max(op.out.len());
++        let (live_l,live_d)=a.reachable(active.values().copied().chain(std::iter::once(scalar)));
++        max_live=max_live.max(live_d+live_l);max_live_leaves=max_live_leaves.max(live_l);
++        max_apply=max_apply.max(a.apply.len());
++        if trace {
++            let (out_l,out_d)=a.reachable([root]);
++            eprintln!("PILOT_FULL_ADD_OP leaf={m} step={step} pivot={:?} width={} out_decisions={out_d} out_terminals={out_l} live_decisions={live_d} live_terminals={live_l} allocated={} apply_cache={} sum_cache={} exact_mul={} exact_add={}",op.pivot,op.out.len(),a.t.len(),a.apply.len(),a.addends.len(),a.products-branch_before,a.sums-sum_before);
++        }
++    }
++    for (_,node) in active {
++        if a.top(node)!=0{return Err("ADD non-scalar final factor".into());}
++        scalar=a.binary(false,scalar,node)?;
++    }
++    let execute_ns=exec.elapsed().as_nanos();
++    eprintln!("PILOT_FULL_ADD_LEAF leaf={m} ops={} pivots={pivots} width={factor_scope_max} max_live_after_op={max_live} max_live_terminals_after_op={max_live_leaves} allocated={} apply_cache_peak={max_apply} final_sum_cache={} exact_leaf_ops={} restrict_ns={restrict_ns} execute_ns={execute_ns}",plan.ops.len(),a.t.len(),a.addends.len(),a.products+a.sums-add_op_before);
++    Ok((a.sum_value(scalar)?,restrict_ns,execute_ns))
++}
++
+ pub(crate) fn solve_diagnostic(
+     p: &Problem,
+     raw: &str,
+@@ -2186,13 +2270,34 @@
+     let mut out = None;
+     let mut restrict_ns = 0;
+     let mut execute_ns = 0;
+-    for (m, plan) in plans.iter().enumerate() {
+-        let phase = Instant::now();
+-        let (f, s) = restrict(&fs, &scalar, &cuts, m)?;
+-        restrict_ns += phase.elapsed().as_nanos();
+-        let phase = Instant::now();
+-        out = cadd(out, execute_diagnostic(f, s, plan, bits, d, diagnostics)?);
+-        execute_ns += phase.elapsed().as_nanos();
++    if std::env::var_os("PILOT_FULL_ADD_EXEC").is_some(){
++        let phase=Instant::now();
++        let mut exact=None;
++        for (m,plan) in plans.iter().enumerate(){
++            let mut a=ACircuit{t:vec![],leaf:BTreeMap::new(),branch:BTreeMap::new(),apply:BTreeMap::new(),
++                addends:BTreeMap::new(),products:0,sums:0,until:d.deadline};
++            let lift=Instant::now();
++            let inputs=fs.iter().map(|f|a.lift(f)).collect::<Result<Vec<_>,_>>()?;
++            let s=a.leaf(scalar.clone())?;
++            let lift_ns=lift.elapsed().as_nanos();
++            eprintln!("PILOT_FULL_ADD_LIFT leaf={m} ns={lift_ns} init_allocated={} init_leaves={} init_decisions={}",a.t.len(),a.leaf.len(),a.branch.len());
++            let do_trace=std::env::var_os("PILOT_FULL_ADD_TRACE").is_some();
++            let (count,r,e)=total_add_leaf(&mut a,&inputs,s,&cuts,m,plan,d,do_trace)?;
++            restrict_ns+=r;
++            execute_ns+=e+lift_ns;
++            exact=radd(exact,count)?;
++        }
++        out=mpfr(exact,bits);
++        eprintln!("PILOT_FULL_ADD_DONE phase_ns={}",phase.elapsed().as_nanos());
++    } else {
++        for (m, plan) in plans.iter().enumerate() {
++            let phase = Instant::now();
++            let (f, s) = restrict(&fs, &scalar, &cuts, m)?;
++            restrict_ns += phase.elapsed().as_nanos();
++            let phase = Instant::now();
++            out = cadd(out, execute_diagnostic(f, s, plan, bits, d, diagnostics)?);
++            execute_ns += phase.elapsed().as_nanos();
++        }
+     }
+     diagnostics.prejoin = Some(PrejoinStats {
+         residual: nodes.len(),

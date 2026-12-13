@@ -1,0 +1,27 @@
+--- a/src/factor_prejoin.rs
++++ b/src/factor_prejoin.rs
+@@ -2278,7 +2278,23 @@
+     }
+     let convert_ns=start_t.elapsed().as_nanos();
+     let solve=Instant::now();
+-    let suffix=Plan{ops,cost:plan.cost.clone(),extra:plan.extra};
++    // The shipped executor validates replay against its plan. Recompute
++    // the suffix's expected shapes/cost from the newly converted inputs,
++    // instead of passing the whole dense plan's accounting.
++    let mut sizes:BTreeMap<_,_>=fs.iter().enumerate().map(|(i,f)|(i,f.values.len())).collect();
++    let mut live=cells;
++    let mut cost=Cost{peak:live+plan.extra,..Cost::default()};
++    for op in &ops {
++        let size=1usize<<op.out.len();
++        cost.peak=cost.peak.max(live+size+plan.extra);
++        if op.pivot.is_some(){cost.width=cost.width.max(op.out.len());cost.work+=2*size*op.ids.len();}
++        else {cost.joins+=1;cost.work+=2*size;}
++        let consumed=op.ids.iter().try_fold(0,|a,i|sizes.remove(i).map(|n|a+n).ok_or("ADD suffix cost owner"))?;
++        live=live+size-consumed;
++        sizes.insert(op.dst,size);
++    }
++    if cost.work>WORK || cost.peak>LIVE || cost.width>WIDTH{return Err("ADD dense suffix cap".into());}
++    let suffix=Plan{ops,cost,extra:plan.extra};
+     let v=execute_diagnostic(fs,s,&suffix,bits,d,&mut SolveDiagnostics::legacy())?;
+     let exec_ns=solve.elapsed().as_nanos();
+     let out=match v {Some(z)=>Some((z.re.to_rational().ok_or("ADD hybrid nonfinite real")?,

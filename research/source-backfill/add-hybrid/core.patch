@@ -1,0 +1,159 @@
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -578,14 +578,20 @@
+ fn failure(reason: &str) -> FailureKind {
+     match reason {
+         "solver cancelled" => FailureKind::Cancelled,
+-        "general deadline" | "prejoin deadline" | "solver deadline" | "source deadline" => {
++        "general deadline" | "prejoin deadline" | "solver deadline" | "source deadline" | "ADD deadline" => {
+             FailureKind::Timeout
+         }
+         "source bytes cap"
+         | "source line cap"
+         | "source literal cap"
+         | "oversize CNF"
+-        | "general frame allocation" => FailureKind::ResourceLimit,
++        | "general frame allocation"
++        | "ADD resource cap"
++        | "ADD GC allocation cap"
++        | "ADD dense conversion cap"
++        | "ADD dense suffix cap"
++        | "ADD exact Dense live cap"
++        | "ADD exact bit cap" => FailureKind::ResourceLimit,
+         "unsupported input semantics" => FailureKind::UnsupportedInput,
+         "source clause cap"
+         | "clause width cap"
+@@ -1709,3 +1715,26 @@
+         }
+     }
+ }
++
++#[cfg(test)]
++mod add_failure_contract {
++    use super::*;
++
++    #[test]
++    fn private_add_failures_have_typed_external_classifications() {
++        for (why,kind) in [
++            ("ADD deadline",FailureKind::Timeout),
++            ("ADD resource cap",FailureKind::ResourceLimit),
++            ("ADD GC allocation cap",FailureKind::ResourceLimit),
++            ("ADD dense conversion cap",FailureKind::ResourceLimit),
++            ("ADD dense suffix cap",FailureKind::ResourceLimit),
++            ("ADD exact Dense live cap",FailureKind::ResourceLimit),
++            ("ADD exact bit cap",FailureKind::ResourceLimit),
++            ("exact local bit cap",FailureKind::RouteRejected),
++            ("solver cancelled",FailureKind::Cancelled),
++            ("ADD invalid compaction root or child",FailureKind::InternalError),
++        ]{
++            assert_eq!(SolveFailure::from_reason(why.into()).kind,kind,"{why}");
++        }
++    }
++}
+--- a/src/factor_prejoin.rs
++++ b/src/factor_prejoin.rs
+@@ -2495,6 +2495,11 @@
+     if std::env::var_os("PILOT_FULL_ADD_EXEC").is_some(){
+         let phase=Instant::now();
+         let mut exact=None;
++        // Exhausted ADD execution is an explicit resource failure, not a
++        // pre-ADD admission rejection eligible for an implicit Auto retry.
++        let add_execution_error = |why: String| {
++            if why == "exact local bit cap" { "ADD exact bit cap".into() } else { why }
++        };
+         for (m,plan) in plans.iter().enumerate(){
+             let mut a=ACircuit{t:vec![],leaf:BTreeMap::new(),branch:BTreeMap::new(),apply:BTreeMap::new(),
+                 addends:BTreeMap::new(),products:0,sums:0,until:d.deadline,token:d.token};
+@@ -2504,10 +2509,11 @@
+             let lift_ns=lift.elapsed().as_nanos();
+             eprintln!("PILOT_FULL_ADD_LIFT leaf={m} ns={lift_ns} init_allocated={} init_leaves={} init_decisions={}",a.t.len(),a.leaf.len(),a.branch.len());
+             let do_trace=std::env::var_os("PILOT_FULL_ADD_TRACE").is_some();
+-            let (count,r,e)=total_add_leaf(&mut a,&inputs,s,&cuts,m,plan,d,do_trace,bits)?;
++            let (count,r,e)=total_add_leaf(&mut a,&inputs,s,&cuts,m,plan,d,do_trace,bits)
++                .map_err(add_execution_error)?;
+             restrict_ns+=r;
+             execute_ns+=e+lift_ns;
+-            exact=radd(exact,count)?;
++            exact=radd(exact,count).map_err(add_execution_error)?;
+         }
+         out=mpfr(exact,bits);
+         eprintln!("PILOT_FULL_ADD_DONE phase_ns={}",phase.elapsed().as_nanos());
+@@ -3659,3 +3665,78 @@
+         });
+     }
+ }
++
++#[cfg(test)]
++mod rollback_full_witness {
++    use super::*;
++
++    fn c(re:&str,im:&str)->Cell<R> {
++        Some((decimal(re).unwrap(),decimal(im).unwrap()))
++    }
++
++    #[derive(Debug,PartialEq,Eq)]
++    struct Snapshot {
++        nodes: Vec<(Option<(usize,usize,usize)>,Cell<R>)>,
++        leaves: BTreeMap<Cell<R>,usize>,
++        branches: BTreeMap<(usize,usize,usize),usize>,
++        roots: [usize;2],
++        truth: Vec<Vec<Cell<R>>>,
++    }
++
++    fn snapshot(a:&ACircuit<'_>, roots:[usize;2])->Snapshot {
++        Snapshot{
++            nodes:a.t.iter().map(|x|match x {
++                ACell::Leaf(v)=>(None,v.clone()),
++                ACell::Branch(v,l,r)=>(Some((*v,*l,*r)),None),
++            }).collect(),
++            leaves:a.leaf.clone(),
++            branches:a.branch.clone(),
++            roots,
++            // Includes nonconsecutive actual variable IDs and absent var 4.
++            truth:roots.iter().map(|&z|(0..8)
++                .map(|i|a.value(z,i,&[1,4,7]).unwrap().clone()).collect()).collect(),
++        }
++    }
++
++    #[test]
++    fn failed_apply_and_multi_root_copy_keep_full_mapping_and_signed_weights() {
++        let original_deadline=Instant::now()+Duration::from_secs(6);
++        let token=CancellationToken::new();
++        let mut a=ACircuit{token:Some(&token),t:vec![],leaf:BTreeMap::new(),branch:BTreeMap::new(),
++            apply:BTreeMap::new(),addends:BTreeMap::new(),products:0,sums:0,until:original_deadline};
++        let irrelevant=a.leaf(c("99","-99")).unwrap();
++        assert_eq!(irrelevant,0);
++        let f=a.lift(&Factor{scope:vec![1,7],values:vec![c("0.5","0.25"),c("0.25","0.5"),c("0.25","-0.125"),c("0.25","-0.125")]}).unwrap();
++        let g=a.lift(&Factor{scope:vec![7],values:vec![c("1","0"),c("2","0")]}).unwrap();
++        let mut roots=[g,f]; // Reversing copy order guarantees g receives a new ID.
++        let expected=snapshot(&a,roots);
++        for error in ["ADD resource cap","ADD deadline"] {
++            ADD_FAULT.with(|x|x.set(Some((4,error))));
++            let aborted=a.transaction(|a|a.binary(false,f,g));
++            assert_eq!(aborted,Err(error.into()));
++            assert!(a.products>0&&a.apply.is_empty()&&a.addends.is_empty());
++            assert_eq!(snapshot(&a,roots),expected);
++            assert_eq!(a.until,original_deadline);
++            assert!(std::ptr::eq(a.token.unwrap(),&token));
++
++            let (leaf,branches)=a.reachable([g]);
++            ADD_FAULT.with(|x|x.set(Some((leaf+branches,error))));
++            assert_eq!(a.compact_roots(&mut roots),Err(error.into()));
++            assert_eq!(snapshot(&a,roots),expected);
++            assert_eq!(a.until,original_deadline);
++            assert!(std::ptr::eq(a.token.unwrap(),&token));
++        }
++
++        a.compact_roots(&mut roots).unwrap();
++        assert_ne!(roots,expected.roots);
++        assert_eq!(snapshot(&a,roots).truth,expected.truth);
++        assert!(!a.leaf.contains_key(&c("99","-99")));
++        let z=a.binary(false,roots[1],roots[0]).unwrap();
++        let z=a.sumout(z,1).unwrap();
++        let z=a.sumout(z,7).unwrap();
++        // Enumerating 00,01,10,11 gives 7/4+i/4; absent variable 4 doubles it.
++        assert_eq!(a.sum_value(z).unwrap(),c("1.75","0.25"));
++        let z=a.sumout(z,4).unwrap();
++        assert_eq!(a.sum_value(z).unwrap(),c("3.5","0.5"));
++    }
++}

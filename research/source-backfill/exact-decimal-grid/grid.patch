@@ -1,0 +1,346 @@
+--- a/src/factor_prejoin.rs
++++ b/src/factor_prejoin.rs
+@@ -260,21 +260,140 @@
+     }
+     Ok(())
+ }
+-fn local_contract<'a>(
+-    bucket: impl Iterator<Item = &'a Factor<R>> + Clone,
++// Private exact local arithmetic. The local algorithm, support semantics,
++// elimination order and all cell/work caps are shared by the two backends.
++trait Exact: Clone + PartialEq {
++    fn unit() -> Self;
++    fn input(q:R, x:&str, y:&str) -> Self;
++    fn rational(self) -> R;
++    fn product(&self,b:&Self)->Result<Self,String>;
++    fn plus(self,b:Self)->Result<Self,String>;
++    fn finish(fs:Vec<Factor<Self>>, nodes:Scope, scalar:Cell<Self>, cost:Cost, d:Control<'_>)->Result<Local,String>;
++}
++impl Exact for R {
++    fn unit()->Self {one()}
++    fn input(q:R,_:&str,_:&str)->Self{q}
++    fn rational(self)->R{self}
++    fn product(&self,b:&Self)->Result<Self,String>{rmul(self,b)}
++    fn plus(self,b:Self)->Result<Self,String>{Ok(radd(Some(self),Some(b))?.unwrap())}
++    fn finish(fs:Vec<Factor<Self>>,nodes:Scope,scalar:Cell<Self>,cost:Cost,_:Control<'_>)->Result<Local,String>{
++        Ok((fs,nodes,scalar,cost))
++    }
++}
++fn mul_scalar<T:Exact>(a:Cell<T>,b:Cell<T>)->Result<Cell<T>,String>{
++    match (a,b) {(Some(a),Some(b))=>Ok(Some(a.product(&b)?)),_=>Ok(None)}
++}
++// A supported zero remains Some. Only the outer None means no model.
++#[derive(Clone,Debug)]
++enum Grid { Z(Integer,Integer,u32), Q(Box<R>) }
++impl Grid {
++    // Only called on tokens that passed the original bounded parser.
++    fn places(s:&str)->u32{
++        let mut parts=s.split(['e','E']);
++        let f=parts.next().unwrap().split_once('.').map_or(0,|(_,t)|t.len()) as i32;
++        let e=parts.next().map_or(0,|x|x.parse::<i32>().unwrap());
++        (f-e).max(0) as u32
++    }
++    // log2(10)<3.322. Bounds charge unreduced components.
++    fn gain(p:u32)->u32{(p*3322).div_ceil(1000)}
++    fn power(p:u32)->Integer{Integer::from(10).pow(p)}
++    fn bits(a:&Integer,b:&Integer)->u32{a.significant_bits().max(b.significant_bits())}
++    fn compact(a:Integer,b:Integer,p:u32)->Self{
++        if a==0 && b==0 {Self::Z(a,b,0)}else{Self::Z(a,b,p)}
++    }
++    fn canonical(&self)->R{self.clone().rational()}
++}
++impl PartialEq for Grid {
++    fn eq(&self,b:&Self)->bool{
++        match (self,b){
++            (Self::Z(x,y,p),Self::Z(u,v,q)) if p==q=>x==u&&y==v,
++            (Self::Q(x),Self::Q(y))=>x==y,
++            _=>self.canonical()==b.canonical()
++        }
++    }
++}
++impl Exact for Grid {
++    fn unit()->Self{Self::Z(1.into(),0.into(),0)}
++    fn input(q:R,x:&str,y:&str)->Self{
++        let p=Self::places(x).max(Self::places(y));
++        let g=Self::gain(p);
++        if g+1>EXACT_BITS || Self::bits(q.0.numer(),q.1.numer())+g>EXACT_BITS {
++            return Self::Q(Box::new(q))
++        }
++        let den=Self::power(p);
++        // Exact denominators must divide the power implied by the token.
++        if !den.is_divisible(q.0.denom()) || !den.is_divisible(q.1.denom()){
++            return Self::Q(Box::new(q))
++        }
++        let lift=|a:&Rational|Integer::from(&den/a.denom())*a.numer();
++        Self::compact(lift(&q.0),lift(&q.1),p)
++    }
++    fn rational(self)->R{
++        match self{
++            Self::Z(x,y,p)=>{
++                let d=Self::power(p);
++                (Rational::from((x,d.clone())),Rational::from((y,d)))
++            },
++            Self::Q(q)=>*q
++        }
++    }
++    fn product(&self,b:&Self)->Result<Self,String>{
++        if let (Self::Z(x,y,p),Self::Z(u,v,q))=(self,b){
++            if *p==0 && *x==1 && *y==0{return Ok(b.clone())}
++            if *q==0 && *u==1 && *v==0{return Ok(self.clone())}
++            if Self::gain(p+q)+1<=EXACT_BITS &&
++                Self::bits(x,y)+Self::bits(u,v)+1<=EXACT_BITS {
++                return Ok(Self::compact(Integer::from(x*u)-Integer::from(y*v),
++                                        Integer::from(x*v)+Integer::from(y*u),p+q))
++            }
++        }
++        Ok(Self::Q(Box::new(rmul(&self.canonical(),&b.canonical())?)))
++    }
++    fn plus(self,b:Self)->Result<Self,String>{
++        if let (Self::Z(x,y,p),Self::Z(u,v,q))=(&self,&b){
++            let scale=(*p).max(*q);
++            let bits=(Self::bits(x,y)+Self::gain(scale-p)).max(Self::bits(u,v)+Self::gain(scale-q));
++            if bits<EXACT_BITS {
++                let (mut x,mut y,mut u,mut v)=(x.clone(),y.clone(),u.clone(),v.clone());
++                if p!=q{
++                    let d=Self::power(p.abs_diff(*q));
++                    if p<q{x*=&d;y*=d}else{u*=&d;v*=d}
++                }
++                return Ok(Self::compact(x+u,y+v,scale))
++            }
++        }
++        Ok(Self::Q(Box::new(self.rational().plus(b.rational())?)))
++    }
++    fn finish(fs:Vec<Factor<Self>>,nodes:Scope,scalar:Cell<Self>,cost:Cost,d:Control<'_>)->Result<Local,String>{
++        let mut result=Vec::with_capacity(fs.len());
++        for f in fs{
++            deadline(d)?;
++            let mut cells=Vec::with_capacity(f.values.len());
++            for (i,v) in f.values.into_iter().enumerate(){
++                if i%64==0{deadline(d)?}
++                cells.push(v.map(|a|checked(a.rational())).transpose()?);
++            }
++            result.push(Factor{scope:f.scope,values:cells});
++        }
++        deadline(d)?;
++        Ok((result,nodes,scalar.map(|a|checked(a.rational())).transpose()?,cost))
++    }
++}
++fn local_contract<'a, T: Exact + 'a>(
++    bucket: impl Iterator<Item = &'a Factor<T>> + Clone,
+     out: &[usize],
+     v: usize,
+     size: usize,
+-) -> Result<Factor<R>, String> {
++) -> Result<Factor<T>, String> {
+     let mut vals = Vec::with_capacity(size);
+     for m in 0..size {
+         let mut pair = [None, None];
+         for (j, positive) in [false, true].into_iter().enumerate() {
+-            let mut x = Some(one());
++            let mut x = Some(T::unit());
+             for f in bucket.clone() {
+                 let b = &f.values[mask(&f.scope, out, m, v, positive)];
+                 x = match (x, b) {
+-                    (Some(a), Some(b)) => Some(rmul(&a, b)?),
++                    (Some(a), Some(b)) => Some(a.product(b)?),
+                     _ => None,
+                 };
+                 if x.is_none() {
+@@ -284,7 +403,7 @@
+             pair[j] = x;
+         }
+         let [a, b] = pair;
+-        vals.push(radd(a, b)?);
++        vals.push(match (a,b){(Some(a),Some(b))=>Some(a.plus(b)?),(a,None)|(None,a)=>a});
+     }
+     Ok(reduce_axes(Factor {
+         scope: out.to_vec(),
+@@ -357,6 +476,20 @@
+     policy: LocalPolicy,
+     diagnostics: &mut SolveDiagnostics,
+ ) -> Result<Local, String> {
++    if std::env::var_os("LOCAL_GRID").is_some(){
++        frontier_kernel::<Grid,PROFILE,ADJ>(p,raw,d,policy,diagnostics)
++    }else{
++        frontier_kernel::<R,PROFILE,ADJ>(p,raw,d,policy,diagnostics)
++    }
++}
++
++fn frontier_kernel<T:Exact,const PROFILE: bool, const ADJ: bool>(
++    p: &Problem,
++    raw: &str,
++    d: Control<'_>,
++    policy: LocalPolicy,
++    diagnostics: &mut SolveDiagnostics,
++) -> Result<Local, String> {
+     let LocalPolicy {
+         incremental,
+         widen,
+@@ -378,13 +511,13 @@
+     if p.clauses.len() > 16_000 {
+         return Err("source clause cap".into());
+     }
+-    let mut weights = vec![[one(), one()]; p.n];
++    let mut weights = vec![[T::unit(), T::unit()]; p.n];
+     for line in raw.lines() {
+         let a: Vec<_> = line.split_whitespace().collect();
+         if a.len() == 7 && a[..3] == ["c", "p", "weight"] {
+             let l: i32 = a[3].parse().map_err(|_| "weight literal")?;
+             weights[l.unsigned_abs() as usize - 1][usize::from(l > 0)] =
+-                checked((decimal(a[4])?, decimal(a[5])?))?;
++                T::input(checked((decimal(a[4])?, decimal(a[5])?))?,a[4],a[5]);
+         }
+     }
+     let scopes: Vec<Vec<usize>> = p
+@@ -406,12 +539,12 @@
+         return Err("initial cells cap".into());
+     }
+     let mut fs = Vec::new();
+-    let mut scalar = Some(one());
++    let mut scalar = Some(T::unit());
+     let insert =
+-        |fs: &mut Vec<Factor<R>>, scalar: &mut Cell<R>, f: Factor<R>| -> Result<(), String> {
++        |fs: &mut Vec<Factor<T>>, scalar: &mut Cell<T>, f: Factor<T>| -> Result<(), String> {
+             let f = reduce_axes(f);
+             if f.scope.is_empty() {
+-                *scalar = rscalar(scalar.take(), f.values.into_iter().next().unwrap())?;
++                *scalar = mul_scalar(scalar.take(), f.values.into_iter().next().unwrap())?;
+             } else {
+                 fs.push(f);
+             }
+@@ -426,7 +559,7 @@
+                         (m & (1 << scope.binary_search(&(l.unsigned_abs() as usize)).unwrap()) != 0)
+                             == (*l > 0)
+                     })
+-                    .then(one)
++                    .then(T::unit)
+             })
+             .collect();
+         insert(&mut fs, &mut scalar, Factor { scope, values })?;
+@@ -448,7 +581,7 @@
+         ..Cost::default()
+     };
+     // Stable factor IDs preserve the old vector's survivor/insertion order.
+-    let mut tables: BTreeMap<usize, Factor<R>> = fs.into_iter().enumerate().collect();
++    let mut tables: BTreeMap<usize, Factor<T>> = fs.into_iter().enumerate().collect();
+     let mut next = tables.len();
+     let mut owners = vec![Scope::new(); p.n + 1];
+     let mut edges: EdgeCounts = if ADJ {
+@@ -468,7 +601,7 @@
+     }
+     let neighbors = |v: usize,
+                      owners: &[Scope],
+-                     tables: &BTreeMap<usize, Factor<R>>,
++                     tables: &BTreeMap<usize, Factor<T>>,
+                      edges: &EdgeCounts|
+      -> Scope {
+         if ADJ {
+@@ -482,7 +615,7 @@
+         }
+     };
+     let key =
+-        |v: usize, owners: &[Scope], tables: &BTreeMap<usize, Factor<R>>, edges: &EdgeCounts| {
++        |v: usize, owners: &[Scope], tables: &BTreeMap<usize, Factor<T>>, edges: &EdgeCounts| {
+             let degree = if ADJ {
+                 edges[v].len()
+             } else {
+@@ -547,7 +680,7 @@
+             let bucket = owners[v].iter().map(|id| &tables[id]);
+             let result = local_contract(bucket, &out, v, size).and_then(|mut f| {
+                 let folded = if f.scope.is_empty() {
+-                    Some(rscalar(
++                    Some(mul_scalar(
+                         scalar.clone(),
+                         f.values.pop().expect("scalar cell"),
+                     )?)
+@@ -610,7 +743,7 @@
+         if f.scope.is_empty() {
+             scalar = match folded {
+                 Some(value) => value,
+-                None => rscalar(scalar.take(), f.values.into_iter().next().unwrap())?,
++                None => mul_scalar(scalar.take(), f.values.into_iter().next().unwrap())?,
+             };
+         } else {
+             live += f.values.len();
+@@ -645,7 +778,7 @@
+     if step_cap.is_none() && nodes.len() > RESIDUAL_CAP {
+         return Err("residual variable cap".into());
+     }
+-    Ok((tables.into_values().collect(), nodes, scalar, cost))
++    T::finish(tables.into_values().collect(), nodes, scalar, cost,d)
+ }
+ fn restrict(
+     fs: &[Factor<R>],
+@@ -2314,3 +2447,72 @@
+         }
+     }
+ }
++#[cfg(test)]
++mod decimal_grid_checks {
++    use super::*;
++    fn pair(a:&str,b:&str)->Grid {
++        Grid::input((decimal(a).unwrap(),decimal(b).unwrap()),a,b)
++    }
++    #[test]
++    fn multiply_align_fallback_and_cap() {
++        let tokens=["0","1","-1","0.10","-0.03","1e+122","0.1010e-100","-5e-3500","1e4096","-1e-4096","1.2e3000"];
++        let mut fast=0;
++        let mut fallback=0;
++        let mut limited=0;
++        for a in tokens {for b in tokens{
++            let x=pair(a,b);
++            assert_eq!(x.canonical(), (decimal(a).unwrap(),decimal(b).unwrap()));
++            for c in tokens {
++                let y=pair(c,if c==a {"0"}else{"-0.125"});
++                let (u,v)=(x.canonical(),y.canonical());
++                let result=x.product(&y);
++                match &result{Ok(Grid::Z(..))=>fast+=1,Ok(Grid::Q(..))=>fallback+=1,Err(_)=>limited+=1}
++                assert_eq!(result.map(Exact::rational),rmul_full_reference(&u,&v));
++                assert_eq!(x.clone().plus(y.clone()).map(Exact::rational),checked((u.0+v.0,u.1+v.1)));
++                assert_eq!(x==y,x.canonical()==y.canonical());
++            }
++        }}
++        assert!(fast>0 && fallback>0 && limited>0);
++        println!("products fast={fast} fallback={fallback} rejected={limited}");
++        assert_eq!(pair("-0.125","1.0"),pair("-125e-3","1.00000"));
++        assert_eq!(pair("1e4000","0").product(&pair("1e-4000","0")).unwrap().rational(),one());
++        assert!(pair("1e-4096","0").product(&pair("1e-4096","0")).is_err());
++    }
++    fn frontier<T:Exact>(text:&str,stop:bool,limit:Option<usize>,d:Control<'_>)->Result<Local,String>{
++        let p=parse_emitted(text,100).unwrap();
++        frontier_kernel::<T,false,true>(&p,text,d,LocalPolicy{incremental:true,widen:true,step_cap:limit,stop_at_bit_cap:stop},&mut SolveDiagnostics::default())
++    }
++    #[test]
++    fn exact_prefixes_deadline_and_rollback() {
++        let text="p cnf 3 2\nc t wmc\nc p weight 1 1e-4096 0 0\nc p weight 2 1e-4096 0 0\n1 0\n2 0\n";
++        let d=Control::from(Instant::now()+Duration::from_secs(6));
++        assert_eq!(frontier::<Grid>(text,false,None,d),Err("exact local bit cap".into()));
++        for lim in [Some(0),Some(1),Some(2),None]{
++            for stop in [false,true]{
++                assert_eq!(frontier::<R>(text,stop,lim,d),frontier::<Grid>(text,stop,lim,d));
++            }
++        }
++        let expired=Control::from(Instant::now());
++        assert_eq!(frontier::<Grid>(text,false,None,expired),Err("prejoin deadline".into()));
++        let supported="p cnf 1 0\nc t wmc\nc p weight 1 -1 0 0\n";
++        let unsat="p cnf 1 2\nc t wmc\n-1 0\n1 0\n";
++        assert_eq!(frontier::<Grid>(supported,false,None,d).unwrap().2,Some((0.into(),0.into())));
++        assert_eq!(frontier::<Grid>(unsat,false,None,d).unwrap().2,None);
++    }
++    #[test]
++    fn same_canonical_frontiers() {
++        let Some(dir)=std::env::var_os("GRID_FIXTURES") else{return};
++        for name in std::fs::read_dir(dir).unwrap().map(|a|a.unwrap().path()){
++            if !name.to_string_lossy().ends_with("-grid.cnf"){continue}
++            let raw=std::fs::read_to_string(&name).unwrap();
++            let mut last=None;
++            for lim in [Some(7),None]{
++                let orig=frontier::<R>(&raw,false,lim,Control::from(Instant::now()+Duration::from_secs(6)));
++                let new=frontier::<Grid>(&raw,false,lim,Control::from(Instant::now()+Duration::from_secs(6)));
++                assert_eq!(orig,new,"{}",name.display());
++                last=Some(match orig { Ok(a)=>format!("remaining={}",a.1.len()),Err(e)=>{assert_eq!(e,"exact local bit cap");e}});
++            }
++            println!("{} identical exact frontier, {}",name.file_name().unwrap().to_string_lossy(),last.unwrap());
++        }
++    }
++}

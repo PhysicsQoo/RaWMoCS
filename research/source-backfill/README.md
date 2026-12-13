@@ -1,0 +1,1 @@
+Isolated WMC research source. Decimal Grid targets the original registry rawmocs 0.5.1; pressure ordering follows Grid. Scope Indexing has one standalone registry patch and separate cumulative / negative benchmark variants. Do not apply together or to the product worktree. Historical runners expect a staged replay layout. No released behavior changes.

@@ -1,0 +1,120 @@
+--- a/src/factor_prejoin.rs
++++ b/src/factor_prejoin.rs
+@@ -263,6 +263,7 @@
+ // Private exact local arithmetic. The local algorithm, support semantics,
+ // elimination order and all cell/work caps are shared by the two backends.
+ trait Exact: Clone + PartialEq {
++    fn load(&self)->usize {0}
+     fn unit() -> Self;
+     fn input(q:R, x:&str, y:&str) -> Self;
+     fn rational(self) -> R;
+@@ -313,6 +314,12 @@
+     }
+ }
+ impl Exact for Grid {
++    fn load(&self)->usize {
++        match self {
++            Grid::Z(x,y,p)=>Self::bits(x,y).max(Self::gain(*p)).saturating_sub(1) as usize,
++            Grid::Q(q)=>[q.0.numer(),q.1.numer(),q.0.denom(),q.1.denom()].into_iter().map(|a|a.significant_bits()).max().unwrap() as usize
++        }
++    }
+     fn unit()->Self{Self::Z(1.into(),0.into(),0)}
+     fn input(q:R,x:&str,y:&str)->Self{
+         let p=Self::places(x).max(Self::places(y));
+@@ -589,8 +596,18 @@
+     } else {
+         Vec::new()
+     };
++    // A factor contributes once per adjacent pivot. No scan of the
++    // residual, no speculative contraction and no extra candidate plan.
++    let mode=std::env::var("PIVOT_LOAD").unwrap_or_default();
++    let active=!mode.is_empty();
++    let load=|f:&Factor<T>|f.values.iter().flatten().map(Exact::load).max().unwrap_or(0);
++    let mut pressure=if active{vec![0usize;p.n+1]}else{Vec::new()};
+     let mut live = 0usize;
+     for (&id, f) in &tables {
++        if active {
++            let w=load(f);
++            for &v in &f.scope {pressure[v]+=w}
++        }
+         live += f.values.len();
+         for &v in &f.scope {
+             owners[v].insert(id);
+@@ -615,25 +632,28 @@
+         }
+     };
+     let key =
+-        |v: usize, owners: &[Scope], tables: &BTreeMap<usize, Factor<T>>, edges: &EdgeCounts| {
++        |pressure:&[usize],v: usize, owners: &[Scope], tables: &BTreeMap<usize, Factor<T>>, edges: &EdgeCounts| {
+             let degree = if ADJ {
+                 edges[v].len()
+             } else {
+                 neighbors(v, owners, tables, edges).len()
+             };
+-            (degree, owners[v].len(), usize::MAX - v)
++            let n=owners[v].len();
++            let w=if active{pressure[v]}else{0};
++            let (a,b)=if mode=="first"{(w,n)}else{(n,w)};
++            (degree,a,b,usize::MAX-v)
+         };
+     // Exact ordered-set queue: no stale entries, one key per active variable.
+     let mut queue: BTreeSet<_> = nodes
+         .iter()
+-        .map(|&v| key(v, &owners, &tables, &edges))
++        .map(|&v| key(&pressure,v, &owners, &tables, &edges))
+         .collect();
+     let mut keys: Vec<_> = (0..=p.n)
+         .map(|v| {
+             if v == 0 {
+                 None
+             } else {
+-                Some(key(v, &owners, &tables, &edges))
++                Some(key(&pressure,v, &owners, &tables, &edges))
+             }
+         })
+         .collect();
+@@ -649,11 +669,11 @@
+         } else {
+             nodes
+                 .iter()
+-                .map(|&v| key(v, &owners, &tables, &edges))
++                .map(|&v| key(&pressure,v, &owners, &tables, &edges))
+                 .min()
+                 .ok_or("local pivot")?
+         };
+-        let v = usize::MAX - k.2;
++        let v = usize::MAX - k.3;
+         let nb = neighbors(v, &owners, &tables, &edges);
+         if nb.len() > local_width {
+             // Preserve every previously admitted width-4 route. Widen only
+@@ -720,6 +740,10 @@
+         let mut bucket = Vec::with_capacity(ids.len());
+         for id in ids {
+             let f = tables.remove(&id).ok_or("local factor owner")?;
++            if active {
++                let w=load(&f);
++                for &u in &f.scope {pressure[u]-=w}
++            }
+             live -= f.values.len();
+             if ADJ {
+                 edge_remove(&mut edges, &f.scope)?;
+@@ -746,6 +770,10 @@
+                 None => mul_scalar(scalar.take(), f.values.into_iter().next().unwrap())?,
+             };
+         } else {
++            if active {
++                let w=load(&f);
++                for &u in &f.scope {pressure[u]+=w}
++            }
+             live += f.values.len();
+             for &u in &f.scope {
+                 owners[u].insert(next);
+@@ -759,7 +787,7 @@
+         nodes.remove(&v);
+         if incremental {
+             for u in nb {
+-                let k = key(u, &owners, &tables, &edges);
++                let k = key(&pressure,u, &owners, &tables, &edges);
+                 keys[u] = Some(k);
+                 if !queue.insert(k) {
+                     return Err("local queue duplicate".into());

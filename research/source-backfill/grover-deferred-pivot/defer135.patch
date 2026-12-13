@@ -1,0 +1,107 @@
+--- a/src/factor_prejoin.rs
++++ b/src/factor_prejoin.rs
+@@ -2624,26 +2624,27 @@
+     #[cfg(test)]
+     Dictionary{scope:Vec<usize>,ids:Vec<u32>,values:Vec<Cell<R>>},
+     #[cfg(test)] Reduced{scope:Vec<usize>,bucket:ReducedBucket},
++    #[cfg(test)] Deferred {scope:Vec<usize>, left:RecipeBucket, rhs:Box<ExactSuffixTable>, keys:Vec<[usize;2]>},
+     #[cfg(test)] Recipe{scope:Vec<usize>,bucket:RecipeBucket},
+ }
+ impl ExactSuffixTable{
+     fn scope(&self)->&[usize]{match self{
+         Self::Plain(f)=>&f.scope,
+-        #[cfg(test)] Self::Dictionary{scope,..}|Self::Reduced{scope,..}|Self::Recipe{scope,..}=>scope,
++        #[cfg(test)] Self::Deferred{scope,..}|Self::Dictionary{scope,..}|Self::Deferred{scope,..}|Self::Reduced{scope,..}|Self::Recipe{scope,..}=>scope,
+     }}
+     fn len(&self)->usize{match self{
+         Self::Plain(f)=>f.values.len(),
+         #[cfg(test)] Self::Dictionary{ids,..}=>ids.len(),
+-        #[cfg(test)] Self::Reduced{scope,..}|Self::Recipe{scope,..}=>1<<scope.len(),
++        #[cfg(test)] Self::Deferred{scope,..}|Self::Reduced{scope,..}|Self::Recipe{scope,..}=>1<<scope.len(),
+     }}
+     fn at(&self,i:usize)->&Cell<R>{match self{
+         Self::Plain(f)=>&f.values[i],
+         #[cfg(test)] Self::Dictionary{ids,values,..}=>&values[ids[i] as usize],
+-        #[cfg(test)] Self::Reduced{..}|Self::Recipe{..}=>unreachable!("checked replay consumer only"),
++        #[cfg(test)] Self::Deferred{..}|Self::Reduced{..}|Self::Recipe{..}=>unreachable!("checked replay consumer only"),
+     }}
+     fn plain(&self)->Result<&Factor<R>,String>{match self{
+         Self::Plain(f)=>Ok(f),
+-        #[cfg(test)] Self::Dictionary{..}|Self::Reduced{..}|Self::Recipe{..}=>Err("structured storage not enabled with budget".into()),
++        #[cfg(test)] Self::Dictionary{..}|Self::Deferred{..}|Self::Reduced{..}|Self::Recipe{..}=>Err("structured storage not enabled with budget".into()),
+     }}
+ }
+ #[cfg(test)]
+@@ -3209,6 +3210,72 @@
+             }).collect::<Result<Vec<_>,_>>()).collect::<Result<Vec<_>,_>>()?;
+         let size=1usize<<op.out.len();
+         #[cfg(test)]
++        if std::env::var_os("PRIVATE_GROVER_DEFER135").is_some() && op_id==135 {
++            if storage.is_some() || op.pivot.is_none() || bucket.len()!=2 || size!=65536{
++                return Err("deferred contraction unsupported shape".into());
++            }
++            let mut src=bucket.into_iter();
++            let Some(ExactSuffixTable::Recipe{bucket:left,..})=src.next() else{return Err("deferred contraction requires recipe".into());};
++            let rhs=src.next().ok_or("missing deferred rhs")?;
++            rhs.plain()?;
++            let mut keys=Vec::with_capacity(size);
++            for m in 0..size {
++                if m%64==0{deadline(d)?;}
++                let ix=|f:usize,b|projections[f].iter().enumerate().fold(0,|i,(j,bit)|i|(bit.map_or(b,|k|(m>>k)&1)<<j));
++                let r=[ix(1,0),ix(1,1)];
++                let b=match (rhs.at(r[0]).is_some(),rhs.at(r[1]).is_some()){
++                    (true,false)=>0,(false,true)=>1,_=>return Err("deferred contraction nonexclusive support".into())
++                };
++                keys.push([ix(0,b),r[b]]);
++            }
++            deadline(d)?;
++            eprintln!("DEFER135 rows={} ms={}",keys.len(),op_started.elapsed().as_millis());
++            if tables.insert(op.dst,ExactSuffixTable::Deferred{scope:op.out.clone(),left,rhs:Box::new(rhs),keys}).is_some(){return Err("duplicate deferred owner".into());}
++            continue;
++        }
++        #[cfg(test)]
++        if bucket.iter().any(|t|matches!(t,ExactSuffixTable::Deferred{..})){
++            let [ExactSuffixTable::Deferred{left,rhs,keys,..},next]=bucket.as_slice() else{return Err("unsupported deferred consumer order".into());};
++            if storage.is_some()||op.pivot.is_none() {return Err("unsupported deferred control".into());}
++            next.plain()?;
++            let mut rows=Vec::with_capacity(size);
++            let mut kinds=[0usize;4];
++            for m in 0..size{
++                let work=(||->Result<Cell<R>,String>{
++                    deadline(d)?;
++                    let ix=|f:usize,b|projections[f].iter().enumerate().fold(0,|i,(j,bit)|i|(bit.map_or(b,|k|(m>>k)&1)<<j));
++                    let [i0,j0]=keys[ix(0,0)];let [i1,j1]=keys[ix(0,1)];
++                    let (c0,u0)=left.at(i0);let(c1,u1)=left.at(i1);
++                    let (f0,f1)=(rhs.at(j0),rhs.at(j1));
++                    let (g0,g1)=(next.at(ix(1,0)),next.at(ix(1,1)));
++                    let (h0,h1)=(rscalar(f0.clone(),g0.clone())?,rscalar(f1.clone(),g1.clone())?);
++                    let kind=if c0!=c1{3}else if h0.is_none()||h1.is_none(){0}else if h0==h1{1}else{2};
++                    let result=if c0!=c1{
++                        radd(rscalar(c0.clone(),rscalar(u0.clone(),h0)?)?,rscalar(c1.clone(),rscalar(u1.clone(),h1)?)?)?
++                    }else if h0.is_some()&&h0==h1{
++                        rscalar(c0.clone(),rscalar(h0,radd(u0.clone(),u1.clone())?)?)?
++                    }else{
++                        rscalar(c0.clone(),radd(rscalar(u0.clone(),h0)?,rscalar(u1.clone(),h1)?)?)?
++                    };
++                    if m%4093==0{
++                        let (a,b)=(rscalar(rscalar(u0.clone(),f0.clone())?,g0.clone())?,rscalar(rscalar(u1.clone(),f1.clone())?,g1.clone())?);
++                        let oracle=if c0==c1 { rscalar(c0.clone(),radd(a,b)?)? } else {radd(rscalar(c0.clone(),a)?,rscalar(c1.clone(),b)?)?};
++                        if oracle!=result{return Err("deferred contraction mismatch".into());}
++                    }
++                    kinds[kind]+=1;
++                    Ok(result)
++                })();
++                match work{Ok(x)=>rows.push(x),Err(e)=>{
++                    eprintln!("DEFER_CONSUMER op={op_id} rows={} target={size} kinds={kinds:?} ms={} stop={e}",rows.len(),op_started.elapsed().as_millis());
++                    return Err(e);
++                }}
++            }
++            deadline(d)?;
++            eprintln!("DEFER_CONSUMER op={op_id} rows={} target={size} kinds={kinds:?} ms={} stop=complete",rows.len(),op_started.elapsed().as_millis());
++            if tables.insert(op.dst,ExactSuffixTable::Plain(Factor{scope:op.out.clone(),values:rows})).is_some(){return Err("duplicate deferred consumer owner".into());}
++            continue;
++        }
++        #[cfg(test)]
+         if bucket.iter().any(|t|matches!(t,ExactSuffixTable::Recipe{..})){
+             let [ExactSuffixTable::Recipe{bucket:red,..},rhs]=bucket.as_slice() else{return Err("unexpected recipe consumer shape".into());};
+             if storage.is_some()||op.pivot.is_none()||matches!(rhs,ExactSuffixTable::Reduced{..}|ExactSuffixTable::Recipe{..}){

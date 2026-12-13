@@ -1,0 +1,47 @@
+--- a/src/factor_prejoin.rs
++++ b/src/factor_prejoin.rs
+@@ -3240,6 +3240,9 @@
+             next.plain()?;
+             let mut rows=Vec::with_capacity(size);
+             let mut kinds=[0usize;4];
++            let cache_on=std::env::var_os("PRIVATE_GROVER_CACHE137").is_some();
++            let mut products=std::collections::HashMap::<(usize,usize),Cell<R>>::new();
++            let mut cache_hits=0usize;
+             for m in 0..size{
+                 let work=(||->Result<Cell<R>,String>{
+                     deadline(d)?;
+@@ -3248,7 +3251,18 @@
+                     let (c0,u0)=left.at(i0);let(c1,u1)=left.at(i1);
+                     let (f0,f1)=(rhs.at(j0),rhs.at(j1));
+                     let (g0,g1)=(next.at(ix(1,0)),next.at(ix(1,1)));
+-                    let (h0,h1)=(rscalar(f0.clone(),g0.clone())?,rscalar(f1.clone(),g1.clone())?);
++                    let mut product=|j, b|->Result<Cell<R>,String>{
++                        let k=ix(1,b);
++                        if cache_on {
++                            if let Some(v)=products.get(&(j,k)){cache_hits+=1;return Ok(v.clone());}
++                        }
++                        let v=rscalar(rhs.at(j).clone(),next.at(k).clone())?;
++                        if cache_on && products.len()<2048{
++                            products.insert((j,k),v.clone());
++                        }
++                        Ok(v)
++                    };
++                    let (h0,h1)=(product(j0,0)?,product(j1,1)?);
+                     let kind=if c0!=c1{3}else if h0.is_none()||h1.is_none(){0}else if h0==h1{1}else{2};
+                     let result=if c0!=c1{
+                         radd(rscalar(c0.clone(),rscalar(u0.clone(),h0)?)?,rscalar(c1.clone(),rscalar(u1.clone(),h1)?)?)?
+@@ -3266,12 +3280,12 @@
+                     Ok(result)
+                 })();
+                 match work{Ok(x)=>rows.push(x),Err(e)=>{
+-                    eprintln!("DEFER_CONSUMER op={op_id} rows={} target={size} kinds={kinds:?} ms={} stop={e}",rows.len(),op_started.elapsed().as_millis());
++                    eprintln!("DEFER_CONSUMER op={op_id} rows={} target={size} kinds={kinds:?} hits={cache_hits} entries={} ms={} stop={e}",rows.len(),products.len(),op_started.elapsed().as_millis());
+                     return Err(e);
+                 }}
+             }
+             deadline(d)?;
+-            eprintln!("DEFER_CONSUMER op={op_id} rows={} target={size} kinds={kinds:?} ms={} stop=complete",rows.len(),op_started.elapsed().as_millis());
++            eprintln!("DEFER_CONSUMER op={op_id} rows={} target={size} kinds={kinds:?} hits={cache_hits} entries={} ms={} stop=complete",rows.len(),products.len(),op_started.elapsed().as_millis());
+             if tables.insert(op.dst,ExactSuffixTable::Plain(Factor{scope:op.out.clone(),values:rows})).is_some(){return Err("duplicate deferred consumer owner".into());}
+             continue;
+         }

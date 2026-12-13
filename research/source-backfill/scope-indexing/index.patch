@@ -1,0 +1,194 @@
+--- a/src/factor_prejoin.rs
++++ b/src/factor_prejoin.rs
+@@ -779,7 +779,148 @@
+     retained: usize,
+     d: Control<'_>,
+ ) -> Result<Option<Plan>, String> {
+-    plan_words_impl::<N, true>(fs, nodes, policy, retained, d)
++    if std::env::var_os("SCOPE_INDEX").is_some() {
++        indexed_plan::<N>(fs,nodes,policy,retained,d)
++    }else{plan_words_impl::<N, true>(fs, nodes, policy, retained, d)}
++}
++fn indexed_plan<const N: usize>(
++    fs: &[Factor<R>],
++    nodes: &Scope,
++    policy: (Option<usize>, bool),
++    retained: usize,
++    d: Control<'_>,
++) -> Result<Option<Plan>, String> {
++    let vars: Vec<_> = nodes.iter().copied().collect();
++    if vars.len() > 64 * N || vars.len() > RESIDUAL_CAP {
++        return Err("plan mask cap".into());
++    }
++    let mut graph = vec![Mask::<N>::empty(); vars.len()];
++    let mut active = Mask::<N>::empty();
++    for i in 0..vars.len() {
++        active.insert(i);
++    }
++    // Only original factors and sum outputs enter later buckets.
++    // Append in factor ID order. Dropped factors leave stale references
++    // that are visited exactly once per incident variable.
++    let mut postings=vec![Vec::<usize>::new();vars.len()];
++    let mut scopes=Vec::with_capacity(fs.len()+vars.len());
++    for (id,f) in fs.iter().enumerate(){
++        let s=&f.scope;
++        let mut m = Mask::<N>::empty();
++        for v in s {
++            m.insert(vars.binary_search(v).map_err(|_| "plan owner")?);
++        }
++        scopes.push((id,m,true));
++        for i in m.indices() {
++            postings[i].push(id);
++            let mut nb = m;
++            nb.remove(i);
++            graph[i].union(nb);
++        }
++    }
++    let mut live = fs.iter().map(|f| f.values.len()).sum::<usize>();
++    let extra = retained + live;
++    let mut cost = Cost {
++        peak: live + extra,
++        ..Cost::default()
++    };
++    let mut ops = Vec::new();
++    let mut next = scopes.len();
++    while active.count() != 0 {
++        deadline(d)?;
++        let i = active
++            .indices()
++            .min_by_key(|&i| {
++                let nb = graph[i];
++                let degree = nb.count();
++                let fill = if policy.0.is_some() {
++                    fill_words(&graph, nb)
++                } else {
++                    0
++                };
++                let v = vars[i];
++                (
++                    policy.0.map_or(degree, |p| fill + p * degree),
++                    degree,
++                    if policy.1 { usize::MAX - v } else { v },
++                )
++            })
++            .ok_or("plan pivot")?;
++        let v = vars[i];
++        let neighbors = graph[i];
++        let nb: Scope = neighbors.indices().map(|j| vars[j]).collect();
++        if nb.len() > WIDTH {
++            return Ok(None);
++        }
++        cost.width = cost.width.max(nb.len());
++        active.remove(i);
++        graph[i] = Mask::empty();
++        let mut bucket=Vec::with_capacity(postings[i].len());
++        for &slot in &postings[i] {
++            let (id,m,active)=&mut scopes[slot];
++            if *active {
++                *active=false;
++                bucket.push((*id,*m));
++            }
++        }
++        while bucket.len() > 2 {
++            let mut best = None;
++            for i in 0..bucket.len() {
++                for j in i + 1..bucket.len() {
++                    let n=bucket[i].1.union_count(bucket[j].1);
++                    if n < nb.len() && best.is_none_or(|k| (n, i, j) < k) {
++                        best = Some((n, i, j));
++                    }
++                }
++            }
++            let Some((n, i, j)) = best else {
++                break;
++            };
++            let size = 1usize << n;
++            if live + size + extra > LIVE {
++                break;
++            }
++            let (ib, b) = bucket.remove(j);
++            let (ia, a) = bucket.remove(i);
++            let mut u=a;
++            u.union(b);
++            cost.work += 2 * size;
++            cost.peak = cost.peak.max(live + size + extra);
++            cost.joins += 1;
++            live = live + size - (1 << a.count()) - (1 << b.count());
++            ops.push(Op {
++                ids: vec![ia, ib],
++                dst: next,
++                out: u.indices().map(|k|vars[k]).collect(),
++                pivot: None,
++            });
++            bucket.push((next, u));
++            next += 1;
++        }
++        let size = 1usize << nb.len();
++        cost.work += 2 * size * bucket.len();
++        cost.peak = cost.peak.max(live + size + extra);
++        if cost.work > WORK || cost.peak > LIVE {
++            return Ok(None);
++        }
++        live = live + size - bucket.iter().map(|(_, s)| 1usize << s.count()).sum::<usize>();
++        ops.push(Op {
++            ids: bucket.iter().map(|(i, _)| *i).collect(),
++            dst: next,
++            out: nb.iter().copied().collect(),
++            pivot: Some(v),
++        });
++        for j in neighbors.indices(){postings[j].push(scopes.len());}
++        scopes.push((next,neighbors,true));
++        next += 1;
++        for j in neighbors.indices() {
++            graph[j].remove(i);
++            let mut fill = neighbors;
++            fill.remove(j);
++            graph[j].union(fill);
++        }
++    }
++    Ok(Some(Plan { ops, cost, extra }))
+ }
+ fn plan_words_impl<const N: usize, const MASK_PAIRS: bool>(
+     fs: &[Factor<R>],
+@@ -2031,6 +2172,41 @@
+         assert!(pair_scan("PAIR_SNAPSHOT_V1 1 4 4 3\n1 2\n1 3\n1 2\n", true).is_err());
+     }
+     #[test]
++    fn indexed_order_and_budget() {
++        let mut compared=0usize;
++        let mut declines=0usize;
++        for n in [1usize,7,19,21,63,64,65,124,129,192,256] {
++            let ids=(0..n).map(|i|1+3*i).collect::<Vec<_>>();
++            let nodes:Scope=ids.iter().copied().collect();
++            let mut seed=733usize;
++            for family in 0..5{
++                let mut fs=Vec::new();
++                for i in 0..2*n {
++                    seed=seed.wrapping_mul(1664525).wrapping_add(1013904223);
++                    let j=match family{0=>i,1=>i+2,2=>i+5,3=>seed,_=>i%3};
++                    let ss:Scope=[ids[i%n],ids[j%n],ids[(i+1)%n]].into_iter().collect();
++                    fs.push(Factor{values:vec![Some(one());1<<ss.len()],scope:ss.into_iter().collect()});
++                }
++                for p in [Some(0),Some(4),None] {
++                    for rev in [false,true] {
++                        for extra in [0,LIVE-1]{
++                            let d=Control::from(Instant::now()+Duration::from_secs(6));
++                            let a=plan_words_impl::<4,true>(&fs,&nodes,(p,rev),extra,d).unwrap();
++                            let b=indexed_plan::<4>(&fs,&nodes,(p,rev),extra,d).unwrap();
++                            assert_eq!(a,b);compared+=1;
++                            if a.is_none(){declines+=1;}
++                            if n<=64 {assert_eq!(a,indexed_plan::<1>(&fs,&nodes,(p,rev),extra,d).unwrap());}
++                        }
++                    }
++                }
++                let expired=Control::from(Instant::now());
++                assert_eq!(indexed_plan::<4>(&fs,&nodes,(None,false),0,expired),Err("prejoin deadline".to_owned()));
++            }
++        }
++        assert!(declines>0 && declines<compared);
++        println!("complete plan comparisons={compared} declines={declines}");
++    }
++    #[test]
+     fn pair_mask_plans_match_ordered_set_reference() {
+         // Full ordered plan, not just aggregate work. Duplicates and dense
+         // buckets exercise repeated merges, tie breaks and appended masks.

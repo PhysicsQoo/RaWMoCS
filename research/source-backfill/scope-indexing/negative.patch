@@ -1,0 +1,177 @@
+--- a/src/factor_prejoin.rs
++++ b/src/factor_prejoin.rs
+@@ -1317,6 +1317,42 @@
+     execute_impl_diagnostic::<BINARY>(fs, scalar, p, bits, d, &mut SolveDiagnostics::legacy())
+ }
+ 
++// Dense schedule replay with per-table value IDs. Zero denotes no support.
++// Index equality is sufficient, never necessary, for exact reuse.
++const SLOTS:usize=8192;
++#[derive(Clone,Copy,Default)]
++struct Memo { args:[u32;4], epoch:usize, id:u32 }
++fn replay_ids(fs:&[Factor<R>],d:Control<'_>)->Result<BTreeMap<usize,Vec<u32>>,String> {
++    let mut m=BTreeMap::new();
++    for (i,f) in fs.iter().enumerate(){
++        deadline(d)?;
++        let mut map=Vec::with_capacity(f.values.len());
++        for (j,v) in f.values.iter().enumerate(){
++            if j%4096==0{deadline(d)?}
++            let id=if v.is_none(){0}
++                else if j<64 {f.values[..j].iter().position(|x|x==v).unwrap_or(j) as u32+1}
++                else {j as u32+1};
++            map.push(id);
++        }
++        m.insert(i,map);
++    }
++    Ok(m)
++}
++#[inline(always)]
++fn branch_ids(ids:&[Vec<u32>], offsets:&[usize], masks:&[usize], add:bool)->(u32,u32) {
++    if ids.is_empty(){return (1,0)}
++    let a=ids[0][offsets[0]|if add{masks[0]}else{0}];
++    if a==0{return (0,0)}
++    if ids.len()==1{return (a,0)}
++    let b=ids[1][offsets[1]|if add{masks[1]}else{0}];
++    if b==0{(0,0)}else{(a,b)}
++}
++#[inline(always)]
++fn slot([a,b,c,d]:[u32;4])->usize{
++    let hash=a.wrapping_mul(0x9e3779b9)^b.wrapping_mul(0xa511e9b3)^c.wrapping_mul(0x85ebca6b)^d.wrapping_mul(0xc2b2ae35);
++    (hash as usize)>>(32-SLOTS.trailing_zeros())
++}
++
+ fn execute_impl_diagnostic<const BINARY: bool>(
+     fs: Vec<Factor<R>>,
+     scalar: Cell<R>,
+@@ -1325,6 +1361,19 @@
+     d: Control<'_>,
+     diagnostics: &mut SolveDiagnostics,
+ ) -> Result<Cell<C>, String> {
++    let reserved = SLOTS*std::mem::size_of::<Memo>() + 4*p.cost.peak
++        + 256*(fs.len()+p.ops.len()+1);
++    let unit=std::mem::size_of::<Cell<C>>();
++    let budget=LIVE.saturating_sub(p.cost.peak);
++    let share=BINARY && !cfg!(feature="m1-last-use-reuse") && std::env::var_os("VALUE_IDS").is_some()
++        && reserved.div_ceil(unit)<=budget;
++    if std::env::var_os("ID_STATS").is_some(){eprintln!("ID_MODE share={share} multi={} budget={budget}",p.ops.iter().filter(|op|op.ids.len()>2).count());}
++    let mut keys=if share{replay_ids(&fs,d)?}else{BTreeMap::new()};
++    let mut slots=if share{vec![Memo::default();SLOTS]}else{vec![]};
++    let mut lookups=0usize;
++    let mut hits=0usize;
++    let mut empty=0usize;
++    let mut epoch=0;
+     let mut tables: BTreeMap<usize, Factor<C>> = fs
+         .into_iter()
+         .enumerate()
+@@ -1346,7 +1395,7 @@
+     let mut scratch = Scratch::new(bits);
+     // Bound additional retained cells by unused certified peak headroom.
+     // The original replay cost remains unchanged; the pool is extra storage.
+-    let recycle_cap = 32_768.min(LIVE.saturating_sub(p.cost.peak));
++    let recycle_cap = 32_768.min(budget.saturating_sub(if share{reserved.div_ceil(unit)}else{0}));
+     let mut recycle = Vec::new();
+     let mut binary_ops = 0usize;
+     let mut binary_visits = 0usize;
+@@ -1372,6 +1421,12 @@
+         if cost.work > WORK || cost.peak > LIVE || cost.width > WIDTH {
+             return Err("execution cap".into());
+         }
++        epoch+=1;
++        let mut remap=if share{Vec::with_capacity(size)}else{Vec::new()};
++        let maps=if share{
++            op.ids.iter().map(|i|keys.remove(i).expect("certified input")).collect::<Vec<_>>()
++        }else{vec![]};
++        let cached=share && bucket.len()<=2;
+         let mut indices = vec![0; bucket.len()];
+         let mut pivots = vec![0; bucket.len()];
+         let mut flips = Vec::new();
+@@ -1427,7 +1482,42 @@
+             if m % 4096 == 0 {
+                 deadline(d)?;
+             }
++            let mut args=[0;4];
++            if cached {
++                lookups+=1;
++                let (a,b)=branch_ids(&maps,&indices,&pivots,false);
++                let (c,e)=if op.pivot.is_some(){branch_ids(&maps,&indices,&pivots,true)}else{(0,0)};
++                args=[a,b,c,e];
++                if m+1<size{
++                    let bit=(m+1).trailing_zeros() as usize;
++                    for (i,x) in indices.iter_mut().enumerate(){*x^=flips[i][bit];}
++                }
++                if a|c==0 {empty+=1;remap.push(0);continue}
++                let prev=slots[slot(args)];
++                if prev.epoch==epoch && prev.args==args {hits+=1;remap.push(prev.id);continue}
++            }
+             let mut branch = |positive: bool, x: &mut C| {
++                if share && !cached {
++                    x.re.assign(1);x.im.assign(0);
++                    for (i,f) in bucket.iter().enumerate(){
++                        let id=maps[i][indices[i]|if positive{pivots[i]}else{0}];
++                        if id==0{return false}
++                        scratch.multiply(x,f.values[(id-1) as usize].as_ref().unwrap());
++                    }
++                    return true
++                }
++                if cached {
++                    let j=if positive{2}else{0};
++                    if maps.is_empty(){x.re.assign(1);x.im.assign(0);return true}
++                    if args[j]==0{return false}
++                    let a=&bucket[0].values[(args[j]-1) as usize];
++                    if maps.len()==2{
++                        return binary_branch(&mut scratch,x,a,&bucket[1].values[(args[j+1]-1) as usize])
++                    }
++                    x.re.assign(1);x.im.assign(0);
++                    scratch.multiply(x,a.as_ref().unwrap());
++                    return true
++                }
+                 if direct {
+                     let a = &bucket[0].values[indices[0] | if positive { pivots[0] } else { 0 }];
+                     let b = &bucket[1].values[indices[1] | if positive { pivots[1] } else { 0 }];
+@@ -1456,6 +1546,15 @@
+                 (false, true) => Some(&right),
+                 _ => None,
+             };
++            if share && !cached {
++                remap.push(if result.is_some(){values.len() as u32+1}else{0});
++            }
++            if cached {
++                debug_assert!(result.is_some());
++                let id=values.len() as u32+1;
++                slots[slot(args)]=Memo{args,epoch,id};
++                remap.push(id);
++            }
+             let cell = result.map(|x| {
+                 #[cfg(feature = "m1-last-use-reuse")]
+                 if recycle.is_empty() {
+@@ -1491,14 +1590,18 @@
+             }
+             #[cfg(not(feature = "m2-buffer-reuse"))]
+             values.push(cell);
+-            if m + 1 < size {
++            if !cached && m + 1 < size {
+                 let bit = (m + 1).trailing_zeros() as usize;
+                 for (i, x) in indices.iter_mut().enumerate() {
+                     *x ^= flips[i][bit];
+                 }
+             }
+         }
+-        live = live + size - bucket.iter().map(|f| f.values.len()).sum::<usize>();
++        live = live + size - bucket.iter().map(|f| 1usize<<f.scope.len()).sum::<usize>();
++        if share {
++            if cached && op.out.is_empty() && remap[0]==0 {values.push(None);}
++            keys.insert(op.dst,remap);
++        }
+         #[cfg(feature = "m2-buffer-reuse")]
+         if let Some(i) = buffer_donor {
+             values = std::mem::take(&mut bucket[i].values);
+@@ -1529,6 +1632,9 @@
+             },
+         );
+     }
++    if share && std::env::var_os("ID_STATS").is_some() {
++        eprintln!("VALUE_IDS total={lookups} empty={empty} hit={hits} reserved={reserved}");
++    }
+     if cost != p.cost {
+         return Err("plan replay drift".into());
+     }

@@ -1,0 +1,205 @@
+--- a/src/factor_prejoin.rs
++++ b/src/factor_prejoin.rs
+@@ -940,7 +940,148 @@
+     retained: usize,
+     d: Control<'_>,
+ ) -> Result<Option<Plan>, String> {
+-    plan_words_impl::<N, true>(fs, nodes, policy, retained, d)
++    if std::env::var_os("SCOPE_INDEX").is_some() {
++        indexed_plan::<N>(fs,nodes,policy,retained,d)
++    }else{plan_words_impl::<N, true>(fs, nodes, policy, retained, d)}
++}
++fn indexed_plan<const N: usize>(
++    fs: &[Factor<R>],
++    nodes: &Scope,
++    policy: (Option<usize>, bool),
++    retained: usize,
++    d: Control<'_>,
++) -> Result<Option<Plan>, String> {
++    let vars: Vec<_> = nodes.iter().copied().collect();
++    if vars.len() > 64 * N || vars.len() > RESIDUAL_CAP {
++        return Err("plan mask cap".into());
++    }
++    let mut graph = vec![Mask::<N>::empty(); vars.len()];
++    let mut active = Mask::<N>::empty();
++    for i in 0..vars.len() {
++        active.insert(i);
++    }
++    // Only original factors and sum outputs enter later buckets.
++    // Append in factor ID order. Dropped factors leave stale references
++    // that are visited exactly once per incident variable.
++    let mut postings=vec![Vec::<usize>::new();vars.len()];
++    let mut scopes=Vec::with_capacity(fs.len()+vars.len());
++    for (id,f) in fs.iter().enumerate(){
++        let s=&f.scope;
++        let mut m = Mask::<N>::empty();
++        for v in s {
++            m.insert(vars.binary_search(v).map_err(|_| "plan owner")?);
++        }
++        scopes.push((id,m,true));
++        for i in m.indices() {
++            postings[i].push(id);
++            let mut nb = m;
++            nb.remove(i);
++            graph[i].union(nb);
++        }
++    }
++    let mut live = fs.iter().map(|f| f.values.len()).sum::<usize>();
++    let extra = retained + live;
++    let mut cost = Cost {
++        peak: live + extra,
++        ..Cost::default()
++    };
++    let mut ops = Vec::new();
++    let mut next = scopes.len();
++    while active.count() != 0 {
++        deadline(d)?;
++        let i = active
++            .indices()
++            .min_by_key(|&i| {
++                let nb = graph[i];
++                let degree = nb.count();
++                let fill = if policy.0.is_some() {
++                    fill_words(&graph, nb)
++                } else {
++                    0
++                };
++                let v = vars[i];
++                (
++                    policy.0.map_or(degree, |p| fill + p * degree),
++                    degree,
++                    if policy.1 { usize::MAX - v } else { v },
++                )
++            })
++            .ok_or("plan pivot")?;
++        let v = vars[i];
++        let neighbors = graph[i];
++        let nb: Scope = neighbors.indices().map(|j| vars[j]).collect();
++        if nb.len() > WIDTH {
++            return Ok(None);
++        }
++        cost.width = cost.width.max(nb.len());
++        active.remove(i);
++        graph[i] = Mask::empty();
++        let mut bucket=Vec::with_capacity(postings[i].len());
++        for &slot in &postings[i] {
++            let (id,m,active)=&mut scopes[slot];
++            if *active {
++                *active=false;
++                bucket.push((*id,*m));
++            }
++        }
++        while bucket.len() > 2 {
++            let mut best = None;
++            for i in 0..bucket.len() {
++                for j in i + 1..bucket.len() {
++                    let n=bucket[i].1.union_count(bucket[j].1);
++                    if n < nb.len() && best.is_none_or(|k| (n, i, j) < k) {
++                        best = Some((n, i, j));
++                    }
++                }
++            }
++            let Some((n, i, j)) = best else {
++                break;
++            };
++            let size = 1usize << n;
++            if live + size + extra > LIVE {
++                break;
++            }
++            let (ib, b) = bucket.remove(j);
++            let (ia, a) = bucket.remove(i);
++            let mut u=a;
++            u.union(b);
++            cost.work += 2 * size;
++            cost.peak = cost.peak.max(live + size + extra);
++            cost.joins += 1;
++            live = live + size - (1 << a.count()) - (1 << b.count());
++            ops.push(Op {
++                ids: vec![ia, ib],
++                dst: next,
++                out: u.indices().map(|k|vars[k]).collect(),
++                pivot: None,
++            });
++            bucket.push((next, u));
++            next += 1;
++        }
++        let size = 1usize << nb.len();
++        cost.work += 2 * size * bucket.len();
++        cost.peak = cost.peak.max(live + size + extra);
++        if cost.work > WORK || cost.peak > LIVE {
++            return Ok(None);
++        }
++        live = live + size - bucket.iter().map(|(_, s)| 1usize << s.count()).sum::<usize>();
++        ops.push(Op {
++            ids: bucket.iter().map(|(i, _)| *i).collect(),
++            dst: next,
++            out: nb.iter().copied().collect(),
++            pivot: Some(v),
++        });
++        for j in neighbors.indices(){postings[j].push(scopes.len());}
++        scopes.push((next,neighbors,true));
++        next += 1;
++        for j in neighbors.indices() {
++            graph[j].remove(i);
++            let mut fill = neighbors;
++            fill.remove(j);
++            graph[j].union(fill);
++        }
++    }
++    Ok(Some(Plan { ops, cost, extra }))
+ }
+ fn plan_words_impl<const N: usize, const MASK_PAIRS: bool>(
+     fs: &[Factor<R>],
+@@ -1107,6 +1248,8 @@
+     d: Control<'_>,
+ ) -> Result<Selected, String> {
+     let retained = fs.iter().map(|f| f.values.len()).sum::<usize>();
++    let reuse=std::env::var_os("SCOPE_REUSE").is_some();
++    let (mut shapes,mut repeated)=(0usize,0usize);
+     let mut high: Vec<_> = nodes.iter().copied().collect();
+     high.sort_by_key(|v| {
+         let nb: Scope = fs
+@@ -1136,11 +1279,24 @@
+                 .copied()
+                 .filter(|v| !cuts.contains(v))
+                 .collect();
+-            let mut plans = Vec::new();
++            let mut plans:Vec<Plan> = Vec::new();
++            let mut keys:Vec<Vec<Vec<usize>>>=Vec::new();
+             let mut cost = local.clone();
+             for m in 0..1usize << cuts.len() {
+                 let (f, _) = restrict(fs, scalar, &cuts, m)?;
+                 let mut leaf: Option<Plan> = None;
++                if reuse && !cuts.is_empty(){
++                    shapes+=1;
++                    // restrict() still runs and checks each scalar. Values
++                    // never enter plan selection once reduce_axes finishes.
++                    if let Some(j)=keys.iter().position(|key|key.iter().eq(f.iter().map(|r|&r.scope))){
++                        deadline(d)?;
++                        leaf=Some(plans[j].clone());
++                        repeated+=1;
++                    }
++                    keys.push(f.iter().map(|r|r.scope.clone()).collect());
++                }
++                if leaf.is_none(){
+                 for p in [Some(0), Some(4), None] {
+                     for reverse in [true, false] {
+                         if let Some(x) = plan(&f, &ns, (p, reverse), retained, d)? {
+@@ -1153,6 +1309,7 @@
+                         }
+                     }
+                 }
++                }
+                 let Some(x) = leaf else {
+                     break;
+                 };
+@@ -1174,6 +1331,9 @@
+             }
+         }
+         if let Some(b) = best {
++            if std::env::var_os("SHAPE_STATS").is_some(){
++                eprintln!("SCOPE_REUSE shapes={shapes} hits={repeated}");
++            }
+             return Ok(b);
+         }
+     }

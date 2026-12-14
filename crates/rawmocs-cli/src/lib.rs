@@ -5,6 +5,8 @@ use std::borrow::Cow;
 use std::io::{BufRead, BufReader, Read};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
+#[cfg(feature = "experimental-add-evaluation")]
+pub mod experimental_add;
 mod factor_prejoin;
 mod general;
 

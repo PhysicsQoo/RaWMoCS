@@ -1,0 +1,75 @@
+name: Verify and install exact wheel
+description: Shared read-only native Python wheel qualification
+inputs:
+  arch:
+    description: arch
+    required: true
+  artifact:
+    description: artifact
+    required: true
+  platform:
+    description: platform
+    required: true
+runs:
+  using: composite
+  steps:
+    - uses: actions/setup-python@v5
+      with:
+        python-version: '3.12'
+    - uses: actions/download-artifact@v4
+      with:
+        name: ${{ inputs.artifact }}
+        path: ${{ runner.temp }}/wheel-input
+    - name: Verify exact candidate identity before independent installation
+      shell: bash
+      run: |
+        set -euo pipefail
+        test "$(uname -m)" = "${{ inputs.arch }}"
+        mkdir -p "$RUNNER_TEMP/wheel-consumer"
+        python scripts/python_package_candidate.py --wheel "$RUNNER_TEMP"/wheel-input/*.whl --platform "${{ inputs.platform }}" --out "$RUNNER_TEMP/wheel-consumer/package-candidate.json"
+        cmp "$RUNNER_TEMP/wheel-input/package-candidate.json" "$RUNNER_TEMP/wheel-consumer/package-candidate.json"
+        python scripts/wheel_source/verify.py "$RUNNER_TEMP/wheel-input" "$GITHUB_WORKSPACE" "$GITHUB_SHA" "${{ inputs.platform }}" "$RUNNER_TEMP/wheel-consumer/wheel-source-review.json"
+    - name: Install downloaded Linux wheel in compiler-free network-disabled runtime
+      if: runner.os == 'Linux'
+      shell: bash
+      run: |
+        set -euo pipefail
+        image=python:3.12-slim-bookworm@sha256:44cf1793efa7c7a476bb0f2cff81443f4a072c90c1cb127e2924933daa3e8c64
+        docker pull "$image"
+        docker image inspect "$image" > "$RUNNER_TEMP/wheel-consumer/runtime-image.json"
+        docker run --rm --network none \
+          -v "$RUNNER_TEMP/wheel-input:/wheels:ro" \
+          -v "$GITHUB_WORKSPACE/python/tests:/tests:ro" \
+          "$image" sh -ec '
+            for tool in cargo rustc cc gcc make; do
+              if command -v "$tool"; then exit 1; fi
+            done
+            python -VV
+            uname -m
+            python -m venv /tmp/consumer
+            /tmp/consumer/bin/python -m pip install --no-index --no-deps --only-binary=:all: /wheels/*.whl
+            cd /tmp
+            /tmp/consumer/bin/python -I -c "import rawmocs; print(rawmocs.__file__, rawmocs.__version__)"
+            /tmp/consumer/bin/python -I -m unittest discover -s /tests -v
+          ' 2>&1 | tee "$RUNNER_TEMP/wheel-consumer/contract.log"
+    - name: Install downloaded macOS wheel in fresh runner without build steps
+      if: runner.os == 'macOS'
+      shell: bash
+      run: |
+        set -euo pipefail
+        python -m venv "$RUNNER_TEMP/wheel-consumer-env"
+        py="$RUNNER_TEMP/wheel-consumer-env/bin/python"
+        unset DYLD_LIBRARY_PATH DYLD_FALLBACK_LIBRARY_PATH PYTHONPATH PYTHONHOME RAWMOCS_TEST_CLI
+        (
+          cd "$RUNNER_TEMP"
+          "$py" -VV
+          sw_vers
+          "$py" -m pip install --no-index --no-deps --only-binary=:all: wheel-input/*.whl
+          "$py" -I -c "import rawmocs; print(rawmocs.__file__, rawmocs.__version__)"
+          "$py" -I -m unittest discover -s "$GITHUB_WORKSPACE/python/tests" -v
+        ) 2>&1 | tee "$RUNNER_TEMP/wheel-consumer/contract.log"
+    - uses: actions/upload-artifact@v4
+      with:
+        name: ${{ inputs.artifact }}-consumer
+        path: ${{ runner.temp }}/wheel-consumer/
+        if-no-files-found: error

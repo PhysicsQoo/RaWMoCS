@@ -1,16 +1,25 @@
 name: Stable package admission (read only)
 on:
   push:
-    branches: ['release/v*']
+    branches: [main, 'release/v*']
     paths:
       - 'crates/rawmocs-*/**'
       - 'packaging/rawmocs/**'
       - 'pyproject.toml'
+      - 'python/**'
+      - 'scripts/python_package_candidate.py'
+      - 'scripts/python_source_inventory.py'
+      - 'scripts/test_python_package_candidate.py'
+      - 'scripts/*wheel_evidence_reuse.py'
       - 'scripts/*stable*'
       - 'scripts/wasm_release.py'
       - 'scripts/wasm/**'
       - 'scripts/replay_unified_admission.py'
       - '.github/actions/wasm-candidate/**'
+      - '.github/actions/wheel-*/**'
+      - 'scripts/wheel_source/**'
+      - 'scripts/wheel_release.py'
+      - 'scripts/test_wheel_release.py'
       - 'scripts/release_source.py'
       - 'scripts/release_python_source.py'
       - 'scripts/stage_single_rust_crate.py'
@@ -23,6 +32,7 @@ concurrency:
   cancel-in-progress: true
 jobs:
   crate:
+    if: github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/heads/release/v') || (github.ref == 'refs/heads/main' && contains(github.event.head_commit.message, '[admit-stable]'))
     runs-on: ubuntu-24.04
     timeout-minutes: 12
     steps:
@@ -37,6 +47,7 @@ jobs:
         run: |
           python3 -m py_compile scripts/stable_release.py scripts/test_stable_release.py
           python3 scripts/test_stable_release.py
+          python3 scripts/test_wheel_release.py
           python3 scripts/verify_stable_version_scope.py
       - name: Native build dependencies
         run: sudo apt-get update -qq && sudo apt-get install -y --no-install-recommends m4 make gcc libgmp-dev libmpfr-dev
@@ -49,6 +60,7 @@ jobs:
           path: ${{ runner.temp }}/stable-crate/
           if-no-files-found: warn
   source:
+    if: github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/heads/release/v') || (github.ref == 'refs/heads/main' && contains(github.event.head_commit.message, '[admit-stable]'))
     runs-on: ubuntu-24.04
     timeout-minutes: 12
     steps:
@@ -74,6 +86,7 @@ jobs:
           if-no-files-found: warn
 
   wasm:
+    if: github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/heads/release/v') || (github.ref == 'refs/heads/main' && contains(github.event.head_commit.message, '[admit-stable]'))
     runs-on: ubuntu-24.04
     timeout-minutes: 28
     steps:
@@ -89,8 +102,89 @@ jobs:
           path: ${{ runner.temp }}/rawmocs-wasm/evidence/
           include-hidden-files: true
           if-no-files-found: error
+  python-portability:
+    if: github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/heads/release/v') || (github.ref == 'refs/heads/main' && contains(github.event.head_commit.message, '[admit-stable]'))
+    name: wheel-producer-${{ matrix.os }}
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15, macos-15-intel]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Build native macOS wheel
+        uses: ./.github/actions/wheel-macos
+        with:
+          os: ${{ matrix.os }}
+
+  python-manylinux:
+    if: github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/heads/release/v') || (github.ref == 'refs/heads/main' && contains(github.event.head_commit.message, '[admit-stable]'))
+    name: wheel-producer-${{ matrix.arch }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            arch: x86_64
+            image: quay.io/pypa/manylinux_2_28_x86_64@sha256:138aa47510791068def4919c447e639cbcf5b40ccd70950015782bfda3f0503f
+          - os: ubuntu-24.04-arm
+            arch: aarch64
+            image: quay.io/pypa/manylinux_2_28_aarch64@sha256:e54f92a88be36c7a085264875afa7d21251f20dd9dccc9e2fbddaa554f45ba82
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Build native manylinux wheel
+        uses: ./.github/actions/wheel-linux
+        with:
+          arch: ${{ matrix.arch }}
+          image: ${{ matrix.image }}
+          relink: ${{ matrix.arch == 'x86_64' }}
+
+  python-wheel-consumer:
+    needs: [python-portability, python-manylinux]
+    if: needs.python-portability.result == 'success' && needs.python-manylinux.result == 'success'
+    name: wheel-consumer-${{ matrix.platform }}
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            arch: x86_64
+            artifact: rawmocs-manylinux-x86_64
+            platform: manylinux_2_28_x86_64
+          - os: ubuntu-24.04-arm
+            arch: aarch64
+            artifact: rawmocs-manylinux-aarch64
+            platform: manylinux_2_28_aarch64
+          - os: macos-15
+            arch: arm64
+            artifact: rawmocs-python-macos-15
+            platform: macosx_11_0_arm64
+          - os: macos-15-intel
+            arch: x86_64
+            artifact: rawmocs-python-macos-15-intel
+            platform: macosx_10_12_x86_64
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Verify and install exact wheel
+        uses: ./.github/actions/wheel-consumer
+        with:
+          arch: ${{ matrix.arch }}
+          artifact: ${{ matrix.artifact }}
+          platform: ${{ matrix.platform }}
+
   assets:
-    needs: [crate, source, wasm]
+    needs: [crate, source, wasm, python-portability, python-manylinux, python-wheel-consumer]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
@@ -103,3 +197,8 @@ jobs:
           path: ${{ runner.temp }}/admission
       - name: Replay exact unified publisher asset contract
         run: python3 scripts/replay_unified_admission.py "$RUNNER_TEMP/admission"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: rawmocs-wheel-distribution-manifest
+          path: ${{ runner.temp }}/admission/wheel-distribution.json
+          if-no-files-found: error

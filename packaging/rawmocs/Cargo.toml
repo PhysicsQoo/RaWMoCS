@@ -1,6 +1,6 @@
 [package]
 name = "rawmocs"
-version = "0.5.0"
+version = "0.5.1"
 edition = "2021"
 license = "MIT"
 description = "Native full signed-complex weighted model counting"
@@ -24,6 +24,7 @@ path = "tests/native_stdio.rs"
 harness = false
 
 [features]
+isolated-and-research = []
 m1-last-use-reuse = []
 m2-buffer-reuse = ["m1-last-use-reuse"]
 cache-cost-profile = []

@@ -1,0 +1,59 @@
+name: Build native manylinux wheel
+description: Shared read-only native Python wheel qualification
+inputs:
+  arch:
+    description: arch
+    required: true
+  image:
+    description: image
+    required: true
+  relink:
+    description: relink
+    required: true
+runs:
+  using: composite
+  steps:
+    - name: Build manylinux candidate and inspect dependencies
+      shell: bash
+      run: |
+        set -euo pipefail
+        mkdir -p "$RUNNER_TEMP/manylinux-evidence"
+        docker pull ${{ inputs.image }}
+        docker image inspect ${{ inputs.image }} > "$RUNNER_TEMP/manylinux-evidence/container-image.json"
+        docker run --rm -e GITHUB_SHA -v "$GITHUB_WORKSPACE:/io:ro" -v "$RUNNER_TEMP/manylinux-evidence:/out" ${{ inputs.image }} bash -euxc '
+          set -euo pipefail
+          cp -a /io /tmp/source
+          cd /tmp/source
+          git config --global --add safe.directory /tmp/source
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          export PATH=/opt/python/cp312-cp312/bin:$HOME/.cargo/bin:$PATH
+          curl --proto "=https" --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain 1.100.1 --component rust-src
+          python -m pip install maturin==1.8.3 auditwheel==6.8.2
+          git show HEAD:crates/rawmocs-python/Cargo.lock | cmp - crates/rawmocs-python/Cargo.lock
+          python scripts/wheel_source/wheel_source.py candidate /tmp/source /out --compatibility manylinux_2_28
+          auditwheel show /out/*.whl | tee /out/auditwheel.txt
+          (python -VV; rustc -Vv; uname -m; python -m pip freeze) > /out/build-environment.txt
+          cargo metadata --locked --manifest-path crates/rawmocs-python/Cargo.toml --format-version 1 > /out/cargo-metadata.json
+          python -m venv /tmp/installed
+          /tmp/installed/bin/python -m pip install --no-index /out/*.whl
+          cd /tmp
+          /tmp/installed/bin/python -I -m unittest discover -s /tmp/source/python/tests -v 2>&1 | tee /out/contract.log
+          sha256sum /out/*.whl > /out/wheel.sha256
+          python /tmp/source/scripts/python_package_candidate.py --wheel /out/*.whl --platform manylinux_2_28_${{ inputs.arch }} --out /out/package-candidate.json
+          if [[ "${{ inputs.arch }}" == x86_64 && "${{ inputs.relink }}" == true ]]; then
+            python /tmp/source/scripts/wheel_source/relink_witness.py /out /tmp/source "$GITHUB_SHA" /out/relink-evidence
+          fi
+        '
+    - uses: actions/upload-artifact@v4
+      if: always()
+      with:
+        name: rawmocs-manylinux-${{ inputs.arch }}
+        path: |
+          ${{ runner.temp }}/manylinux-evidence/*.whl
+          ${{ runner.temp }}/manylinux-evidence/*-wheel-source.tar.gz
+          ${{ runner.temp }}/manylinux-evidence/*.json
+          ${{ runner.temp }}/manylinux-evidence/*.txt
+          ${{ runner.temp }}/manylinux-evidence/*.log
+          ${{ runner.temp }}/manylinux-evidence/*.sha256
+          ${{ runner.temp }}/manylinux-evidence/relink-evidence/
+        if-no-files-found: error

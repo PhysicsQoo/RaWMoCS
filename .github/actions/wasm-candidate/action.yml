@@ -12,9 +12,40 @@ runs:
         toolchain: '1.100.1'
         targets: wasm32-unknown-emscripten
         components: rust-src
-    - uses: mymindstorm/setup-emsdk@v14
+    - name: Fingerprint the routine SDK cache
+      if: inputs.mode == 'routine'
+      id: sdk-key
+      shell: bash
+      run: |
+        set -euo pipefail
+        fingerprint=$(
+          printf '%s\n' "${ImageOS:-unknown}" "${ImageVersion:-unknown}" "$(uname -m)" \
+            'setup-emsdk-4528d102f7230f0e7b276855c01ea1159be0e984' 'emsdk-4.0.23' \
+            'release-aaa43392544d695232b70eda706d751f18980c2a' | sha256sum | cut -d' ' -f1
+        )
+        echo "key=rawmocs-routine-sdk-$fingerprint" >> "$GITHUB_OUTPUT"
+    - name: Setup unchanged admission toolchain
+      if: inputs.mode == 'admission'
+      uses: mymindstorm/setup-emsdk@v14
       with:
         version: '4.0.23'
+    - name: Setup pinned cached routine toolchain
+      if: inputs.mode == 'routine'
+      uses: emscripten-core/setup-emsdk@4528d102f7230f0e7b276855c01ea1159be0e984
+      with:
+        version: '4.0.23'
+        emsdk-version: '4.0.23'
+        actions-cache-folder: '.ci-emsdk-cache'
+        cache-key: ${{ steps.sdk-key.outputs.key }}
+    - name: Verify routine compiler identity
+      if: inputs.mode == 'routine'
+      shell: bash
+      run: |
+        set -euo pipefail
+        version=$(emcc --version)
+        printf '%s\n' "$version"
+        grep -F '4.0.23' <<< "$version"
+        grep -F '7a5d93b50f6a3a35e85a0d2fc9e667b8498e6aed' <<< "$version"
     - name: Install bounded build and browser prerequisites
       shell: bash
       run: |

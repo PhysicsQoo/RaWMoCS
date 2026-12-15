@@ -115,6 +115,29 @@ class StableReleaseTests(unittest.TestCase):
                     authorize_pypi(self.r)
                 self.assertEqual(authorize_pypi(self.r | {"pypi": True}), self.rev)
 
+    def test_pypi_readback_waits_for_complete_set_and_preserves_conflicts(self):
+        from stable_release import verify_pypi
+        file = {f"rawmocs-{self.v}.tar.gz": b"admitted bytes"}
+        with patch("stable_release.authorize_pypi") as authorize, \
+             patch("stable_release.time.sleep") as sleep, \
+             patch("stable_release.pypi_missing", side_effect=(file, file, {})) as check:
+            verify_pypi(self.r, file)
+            authorize.assert_called_once_with(self.r)
+            self.assertEqual(check.call_count, 3)
+            self.assertEqual(sleep.call_count, 2)
+        with patch("stable_release.authorize_pypi"), patch("stable_release.time.sleep") as sleep, \
+             patch("stable_release.pypi_missing", return_value=file) as check:
+            with self.assertRaisesRegex(ValueError, "PyPI incomplete"):
+                verify_pypi(self.r, file)
+            self.assertEqual(check.call_count, 6)
+            self.assertEqual(sleep.call_count, 5)
+        with patch("stable_release.authorize_pypi"), patch("stable_release.time.sleep") as sleep, \
+             patch("stable_release.pypi_missing", side_effect=ValueError("PyPI file hash conflict")) as check:
+            with self.assertRaisesRegex(ValueError, "file hash conflict"):
+                verify_pypi(self.r, file)
+            check.assert_called_once()
+            sleep.assert_not_called()
+
     def test_registry_new_and_resume(self):
         rows=[self.base,{"vers":"0.4.0-rc.1","cksum":"c"*64,"yanked":False}]
         self.assertEqual(index_state(rows,self.v,self.sha),"READY")

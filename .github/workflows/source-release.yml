@@ -65,6 +65,7 @@ jobs:
     timeout-minutes: 5
     outputs:
       registry_state: ${{ steps.admit.outputs.registry_state }}
+      pypi_requested: ${{ steps.admit.outputs.pypi_requested }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -126,3 +127,35 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: python3 scripts/stable_release.py publish
+
+  stable-pypi:
+    name: Publish admitted Python bytes using PyPI Trusted Publishing
+    needs: [stable-validate, stable-publish]
+    if: github.repository == 'PhysicsQoo/RaWMoCS' && github.ref == 'refs/heads/main' && github.event_name == 'workflow_dispatch' && inputs.registry_mode == 'stable-trusted' && needs.stable-validate.outputs.pypi_requested == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    environment: pypi
+    permissions:
+      contents: read
+      actions: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Verify exact public corresponding sources and stage only missing admitted files
+        id: pypi
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 scripts/stable_release.py pypi-stage
+      - name: Submit only missing admitted Python distributions
+        if: steps.pypi.outputs.needed == 'true'
+        uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
+        with:
+          packages-dir: ${{ steps.pypi.outputs.directory }}
+      - name: Read back all admitted Python file digests and bytes
+        if: always() && steps.pypi.outcome == 'success'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 scripts/stable_release.py pypi-verify

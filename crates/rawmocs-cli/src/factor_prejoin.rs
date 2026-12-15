@@ -1110,6 +1110,21 @@ fn plan_words_impl<const N: usize, const MASK_PAIRS: bool>(
     Ok(Some(Plan { ops, cost, extra }))
 }
 type Selected = (Vec<usize>, Vec<Plan>, Cost);
+// A nonempty factor is stable iff every axis has at least one differing pair.
+// The equality deliberately includes support (None differs from a zero weight).
+#[cfg(test)]
+fn no_cut_factor_stable<T: PartialEq>(f: &Factor<T>) -> bool {
+    !f.scope.is_empty() && (0..f.scope.len()).all(|j| {
+        let bit = 1 << j;
+        (0..f.values.len()).filter(|m| m & bit == 0)
+            .any(|m| f.values[m] != f.values[m | bit])
+    })
+}
+#[cfg(test)]
+fn no_cut_reuse_enabled() -> bool {
+    std::env::var("RAWMOCS_PILOT_NO_CUT_REUSE").as_deref() == Ok("1")
+}
+
 fn choose(
     fs: &[Factor<R>],
     nodes: &Scope,
@@ -1117,6 +1132,20 @@ fn choose(
     local: &Cost,
     d: Control<'_>,
 ) -> Result<Selected, String> {
+    #[cfg(test)]
+    let borrow_no_cut = if no_cut_reuse_enabled() {
+        let mut stable = true;
+        for f in fs {
+            deadline(d)?;
+            if !no_cut_factor_stable(f) {
+                stable = false;
+                break;
+            }
+        }
+        stable
+    } else {
+        false
+    };
     let retained = fs.iter().map(|f| f.values.len()).sum::<usize>();
     let mut high: Vec<_> = nodes.iter().copied().collect();
     high.sort_by_key(|v| {
@@ -1150,6 +1179,13 @@ fn choose(
             let mut plans = Vec::new();
             let mut cost = local.clone();
             for m in 0..1usize << cuts.len() {
+                #[cfg(test)]
+                let f: std::borrow::Cow<'_, [Factor<R>]> = if cuts.is_empty() && borrow_no_cut {
+                    std::borrow::Cow::Borrowed(fs)
+                } else {
+                    std::borrow::Cow::Owned(restrict(fs, scalar, &cuts, m)?.0)
+                };
+                #[cfg(not(test))]
                 let (f, _) = restrict(fs, scalar, &cuts, m)?;
                 let mut leaf: Option<Plan> = None;
                 for p in [Some(0), Some(4), None] {
@@ -2663,5 +2699,52 @@ fn structural_high_side_handoff_pilot() -> Result<(),String> {
             println!("PILOT round={round} direct={direct} full={elapsed} ingress={ingress} serialize={serialization} local={} choose={} restrict={} execute={} work={} peak={} sat={} real={} imag={}",st.local_ns,st.choose_ns,st.restrict_ns,st.execute_ns,st.work,st.peak,answer.sat,answer.count.re.to_string_radix(10,Some(34)),answer.count.im.to_string_radix(10,Some(34)));
         }
     }
+    Ok(())
+}
+
+#[test]
+#[ignore = "private fixture diagnostic"]
+fn no_cut_shapes_match_materialized_restriction() -> Result<(), String> {
+    // An axis is globally irrelevant iff every pair of entries differing on
+    // that axis agrees. The set is independent of the elimination order for
+    // irrelevant axes. This deliberately compares Option values: zero != UNSAT.
+    fn axes<T: PartialEq>(f: &Factor<T>) -> Vec<usize> {
+        f.scope.iter().enumerate().filter_map(|(j,v)| {
+            let b=1<<j;
+            (0..f.values.len()).filter(|k|k&b==0)
+                .any(|k|f.values[k]!=f.values[k|b]).then_some(*v)
+        }).collect()
+    }
+    // Exhaust all 2-axis tables over {UNSAT, SAT-zero, SAT-one}.
+    for mut code in 0..81usize {
+        let mut values=vec![];
+        for _ in 0..4 {
+            values.push(match code%3 { 0=>None, 1=>Some(0), _=>Some(1) });
+            code/=3;
+        }
+        let f=Factor{scope:vec![1,2],values};
+        let projected = reduce_axes(f.clone());
+        assert_eq!(axes(&f), projected.scope);
+        assert_eq!(no_cut_factor_stable(&f), f.scope == projected.scope);
+    }
+    let raw=std::fs::read_to_string(std::env::var("RAWMOCS_PILOT_CNF").unwrap()).unwrap();
+    let p=super::parse_emitted_control(&raw,100,None)?;
+    let d=Control{deadline:Instant::now()+Duration::from_secs(6),token:None};
+    let (fs,nodes,scalar,local)=local_frontier_diagnostic::<false,true>(
+        &p,PilotWeights::Text(&raw),d,LocalPolicy{
+            incremental:true,widen:true,step_cap:None,stop_at_bit_cap:false
+        },&mut SolveDiagnostics::default())?;
+    let start=Instant::now();
+    let witness:Vec<_>=fs.iter().map(axes).filter(|s|!s.is_empty()).collect();
+    let shape_ns=start.elapsed().as_nanos();
+    let start=Instant::now();
+    let (materialized,s)=restrict(&fs,&scalar,&[],0)?;
+    let materialized_ns=start.elapsed().as_nanos();
+    assert_eq!(witness,materialized.iter().map(|f|f.scope.clone()).collect::<Vec<_>>());
+    assert_eq!(materialized.iter().map(|f|f.values.len()).sum::<usize>(),witness.iter().map(|s|1usize<<s.len()).sum::<usize>());
+    let (cuts,_,_)=choose(&fs,&nodes,&scalar,&local,d)?;
+    println!("NO_CUT_SHAPE residual={} input_factors={} input_numeric_cells={} reduced_factors={} reduced_numeric_cells={} scalar_fold={} selected_cuts={} shape_ns={shape_ns} materialized_ns={materialized_ns}",
+        nodes.len(),fs.len(),fs.iter().map(|f|f.values.len()).sum::<usize>(),materialized.len(),
+        materialized.iter().map(|f|f.values.len()).sum::<usize>(),s!=scalar,cuts.len());
     Ok(())
 }

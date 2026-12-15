@@ -52,14 +52,6 @@ class PackageGateTests(unittest.TestCase):
         self.assertEqual(gate.audit_wheel(self.wheel, self.ident, self.platform)["filename"],
                          self.wheel.name)
 
-    def test_branded_metadata_on_normalized_wheel(self):
-        self.members[self.dist + "METADATA"] = self.meta.replace(b"Name: rawmocs", b"Name: RaWMoCS")
-        self.write_wheel()
-        ident = self.ident | {"name": "RaWMoCS"}
-        self.assertEqual(gate.audit_wheel(self.wheel, ident, self.platform)["filename"], self.wheel.name)
-        with self.assertRaisesRegex(ValueError, "metadata mismatch: Name"):
-            gate.audit_wheel(self.wheel, self.ident, self.platform)
-
     def test_wrong_version(self):
         self.members[self.dist + "METADATA"] = self.meta.replace(b"0.3.0a1", b"0.3.0")
         self.write_wheel()

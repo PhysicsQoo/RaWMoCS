@@ -37,7 +37,7 @@ def identity():
     binding = load("crates/rawmocs-python/Cargo.toml")
     cli = load("crates/rawmocs-cli/Cargo.toml")["package"]
     py_version = binding["package"]["version"].replace("-alpha.", "a")
-    require(project["name"] in ("rawmocs", "RaWMoCS") and project["version"] == py_version,
+    require(project["name"] == "rawmocs" and project["version"] == py_version,
             "Python/Rust binding version mismatch")
     require(binding["dependencies"]["rawmocs_mpfr"]["version"] == "=" + cli["version"],
             "binding must pin shared CLI version")

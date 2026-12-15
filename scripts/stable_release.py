@@ -193,7 +193,7 @@ def verify_pypi_metadata(r, assets):
         else:
             metadata = archive_files(data,v)["PKG-INFO"]
         msg = BytesParser().parsebytes(metadata)
-        require(msg.get_all("Name") == ["RaWMoCS"] and msg.get_all("Version") == [v],
+        require(msg.get_all("Name") == ["rawmocs"] and msg.get_all("Version") == [v],
                 "PyPI distribution name/version identity")
         links = [tuple(part.strip() for part in x.split(",",1))
                  for x in msg.get_all("Project-URL",[])]

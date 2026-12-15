@@ -3,7 +3,7 @@ requires = ["maturin==1.8.3"]
 build-backend = "maturin"
 
 [project]
-name = "RaWMoCS"
+name = "rawmocs"
 version = "0.5.2"
 description = "Native signed-complex weighted model counting with RaWMoCS"
 requires-python = ">=3.12,<3.13"

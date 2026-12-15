@@ -45,7 +45,7 @@ cross-channel acceptance requires exact PyPI readback as well as the
 existing GitHub, crates.io, WASM and CLI receipts. This does not change the
 QuPRS pin or constitute separate solver admission.
 
-The first PyPI publication must carry the distribution metadata name
-`RaWMoCS` to match the repository. Package lookup, artifact filenames, and
-the Python import remain normalized to `rawmocs`. Check the live display
-after publication; do not rename or modify admitted artifacts.
+PyPI project display casing is set by the project name on the pending
+Trusted Publisher. To display `RaWMoCS`, use that spelling there. Keep the
+Python distribution metadata, artifact filenames and import as `rawmocs`;
+changing that metadata under the pinned builder also changes artifact names.

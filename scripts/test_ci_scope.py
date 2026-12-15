@@ -199,7 +199,12 @@ class ManualLongCI(unittest.TestCase):
         self.assertIn("name: rawmocs-wasm-candidate", admission)
         action = (self.root.parent / "actions/wasm-candidate/action.yml").read_text()
         self.assertIn("default: admission", action)
-        self.assertEqual(action.count("if: inputs.mode == 'routine'"), 2)
+        self.assertEqual(action.count("if: inputs.mode == 'routine'"), 5)
+        self.assertIn("if: inputs.mode == 'admission'\n      uses: mymindstorm/setup-emsdk@v14", action)
+        self.assertIn("if: inputs.mode == 'routine'\n      uses: emscripten-core/setup-emsdk@4528d102f7230f0e7b276855c01ea1159be0e984", action)
+        self.assertIn("actions-cache-folder: '.ci-emsdk-cache'", action)
+        self.assertIn("cache-key: ${{ steps.sdk-key.outputs.key }}", action)
+        self.assertIn("grep -F '7a5d93b50f6a3a35e85a0d2fc9e667b8498e6aed'", action)
         self.assertNotIn("restore-keys:", action)
         self.assertIn("path: ${{ runner.temp }}/rawmocs-gmp-cache", action)
 

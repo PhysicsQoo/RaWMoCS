@@ -22,6 +22,16 @@ const DECIMAL_EXPONENT_MAX: i32 = 4096;
 type Scope = BTreeSet<usize>;
 type R = (Rational, Rational);
 type Cell<T> = Option<T>;
+// Experimental policy: constrain M1 reuse to an operation at the recorded
+// replay peak, and only for structurally large plans. This byte count is
+// the dense slot footprint, not a heap/RSS estimate or a resource limit.
+#[cfg(feature = "m1-peak-reuse")]
+fn m1_peak_allowed(peak: usize, live: usize, size: usize, extra: usize) -> bool {
+    const MIN_SLOT_BYTES: usize = 32 * 1024 * 1024;
+    live.saturating_add(size).saturating_add(extra) == peak
+        && peak.saturating_mul(std::mem::size_of::<Cell<C>>()) >= MIN_SLOT_BYTES
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Factor<T> {
     scope: Vec<usize>,
@@ -350,6 +360,122 @@ struct LocalPolicy {
     stop_at_bit_cap: bool,
 }
 
+#[cfg(feature = "isolated-and-research")]
+struct IsolatedAndFactors {
+    used: Vec<bool>,
+    gone: Vec<bool>,
+    factors: Vec<Factor<R>>,
+    work: usize,
+}
+
+// Exact opt-in lowering of an isolated, fully defined weighted helper.
+// Under z <-> AND(l_1..l_k), every parent assignment has precisely one z.
+// Replace z by its existing literal weight evaluated at that value.
+#[cfg(feature = "isolated-and-research")]
+fn isolated_and_factors(
+    p: &Problem,
+    weights: &[[R; 2]],
+    scopes: &[Vec<usize>],
+    initial: usize,
+    d: Control<'_>,
+) -> Result<IsolatedAndFactors, String> {
+    let mut used = vec![false; p.clauses.len()];
+    let mut gone = vec![false; p.n + 1];
+    let mut output = Vec::new();
+    let mut work = 0usize;
+    let mut occ = vec![Vec::new(); p.n + 1];
+    for (i, c) in p.clauses.iter().enumerate() {
+        deadline(d)?;
+        for &l in c {
+            occ[l.unsigned_abs() as usize].push(i);
+        }
+    }
+    for z in 1..=p.n {
+        deadline(d)?;
+        let set = &occ[z];
+        let k = set.len().saturating_sub(1);
+        if !(2..=8).contains(&k) || set.iter().any(|&i| used[i]) {
+            continue;
+        }
+        let zlit = z as i32;
+        let mut positives = set
+            .iter()
+            .copied()
+            .filter(|&i| p.clauses[i].contains(&zlit));
+        let Some(i) = positives.next() else {
+            continue;
+        };
+        if positives.next().is_some() || p.clauses[i].len() != k + 1 || scopes[i].len() != k + 1 {
+            continue;
+        }
+        let mut parents = BTreeSet::new();
+        let mut ok = true;
+        for &j in set {
+            if i == j {
+                continue;
+            }
+            let c = &p.clauses[j];
+            if c.len() != 2 {
+                ok = false;
+                break;
+            }
+            let pin = if c[0] == -zlit {
+                c[1]
+            } else if c[1] == -zlit {
+                c[0]
+            } else {
+                ok = false;
+                break;
+            };
+            if pin.unsigned_abs() as usize == z || !parents.insert(pin) {
+                ok = false;
+                break;
+            }
+        }
+        // Comparing with a signed set rejects missing, duplicate, or
+        // contradictory input definitions, regardless of clause/literal order.
+        if !ok
+            || parents.len() != k
+            || p.clauses[i]
+                .iter()
+                .any(|&l| l != zlit && !parents.contains(&(-l)))
+        {
+            continue;
+        }
+        let scope: Vec<_> = scopes[i].iter().copied().filter(|&u| u != z).collect();
+        let n = 1usize << scope.len();
+        if work.saturating_add(n) > LOCAL_WORK
+            || initial.saturating_add(work).saturating_add(n) > LIVE
+        {
+            break;
+        }
+        let mut index = 0;
+        for pin in parents {
+            let bit = scope
+                .binary_search(&(pin.unsigned_abs() as usize))
+                .map_err(|_| "AND lowering input scope")?;
+            if pin > 0 {
+                index |= 1 << bit;
+            }
+        }
+        let [lo, hi] = &weights[z - 1];
+        let mut values = vec![Some(lo.clone()); n];
+        values[index] = Some(hi.clone());
+        output.push(Factor { scope, values });
+        for &j in set {
+            used[j] = true;
+        }
+        gone[z] = true;
+        work += n;
+    }
+    Ok(IsolatedAndFactors {
+        used,
+        gone,
+        factors: output,
+        work,
+    })
+}
+
 fn local_frontier_diagnostic<const PROFILE: bool, const ADJ: bool>(
     p: &Problem,
     raw: &str,
@@ -417,7 +543,30 @@ fn local_frontier_diagnostic<const PROFILE: bool, const ADJ: bool>(
             }
             Ok(())
         };
-    for (c, scope) in p.clauses.iter().zip(scopes) {
+    #[cfg(feature = "isolated-and-research")]
+    let IsolatedAndFactors {
+        used,
+        gone,
+        factors: isolated,
+        work: fold_work,
+    } = isolated_and_factors(p, &weights, &scopes, initial, d)?;
+    #[cfg(feature = "isolated-and-research")]
+    if diagnostics.legacy_stderr {
+        eprintln!(
+            "PREJOIN_ISOLATED_AND count={} cells={fold_work}",
+            isolated.len()
+        );
+    }
+    #[cfg(feature = "isolated-and-research")]
+    for f in isolated {
+        insert(&mut fs, &mut scalar, f)?;
+    }
+    let clauses = p.clauses.iter().zip(scopes);
+    #[cfg(feature = "isolated-and-research")]
+    let clauses = clauses
+        .enumerate()
+        .filter_map(|(j, pair)| (!used[j]).then_some(pair));
+    for (c, scope) in clauses {
         deadline(d)?;
         let values = (0..1usize << scope.len())
             .map(|m| {
@@ -432,6 +581,10 @@ fn local_frontier_diagnostic<const PROFILE: bool, const ADJ: bool>(
         insert(&mut fs, &mut scalar, Factor { scope, values })?;
     }
     for (i, [a, b]) in weights.into_iter().enumerate() {
+        #[cfg(feature = "isolated-and-research")]
+        if gone[i + 1] {
+            continue;
+        }
         insert(
             &mut fs,
             &mut scalar,
@@ -442,9 +595,15 @@ fn local_frontier_diagnostic<const PROFILE: bool, const ADJ: bool>(
         )?;
     }
     tick(&mut phase, &mut times[0]);
-    let mut nodes: Scope = (1..=p.n).collect();
+    let indexed_nodes = 1..=p.n;
+    #[cfg(feature = "isolated-and-research")]
+    let indexed_nodes = indexed_nodes.filter(|&u| !gone[u]);
+    let mut nodes: Scope = indexed_nodes.collect();
+    #[cfg(not(feature = "isolated-and-research"))]
+    let fold_work = 0;
     let mut cost = Cost {
-        peak: initial,
+        work: fold_work,
+        peak: initial + fold_work,
         ..Cost::default()
     };
     // Stable factor IDs preserve the old vector's survivor/insertion order.
@@ -1232,13 +1391,24 @@ fn execute_impl_diagnostic<const BINARY: bool>(
         // (or two cells for its pivot) for each output assignment. Only after
         // both branches have been evaluated may these cells be moved.
         #[cfg(feature = "m1-last-use-reuse")]
-        let donor = bucket.iter().position(|f| {
-            f.scope
-                .iter()
-                .copied()
-                .filter(|&v| Some(v) != op.pivot)
-                .eq(op.out.iter().copied())
-        });
+        let donor = {
+            #[cfg(feature = "m1-peak-reuse")]
+            let enabled = diagnostics.oneshot_cli_peak_reuse
+                && m1_peak_allowed(p.cost.peak, live, size, p.extra);
+            #[cfg(not(feature = "m1-peak-reuse"))]
+            let enabled = true;
+            if enabled {
+                bucket.iter().position(|f| {
+                    f.scope
+                        .iter()
+                        .copied()
+                        .filter(|&v| Some(v) != op.pivot)
+                        .eq(op.out.iter().copied())
+                })
+            } else {
+                None
+            }
+        };
         // Exact-size pivot-independent donor: its index equals the output
         // index. Both branch reads finish before that slot is overwritten.
         // No retained excess capacity, no shrink or extra table allocation.
@@ -1558,6 +1728,74 @@ fn pair_scan(raw: &str, use_mask: bool) -> Result<String, String> {
 }
 #[cfg(test)]
 mod tests {
+    #[cfg(feature = "isolated-and-research")]
+    #[test]
+    fn isolated_weighted_and_retains_both_signed_weights_and_refuses_extra_consumers() {
+        let verify = |body: &str, n: usize, cert: bool, initial: usize| {
+            let raw = format!("p cnf {n} {}\nc t wmc\n{body}", body.lines().count());
+            let p = parse_emitted(&raw, 100).unwrap();
+            let scopes: Vec<Vec<usize>> = p
+                .clauses
+                .iter()
+                .map(|c| {
+                    c.iter()
+                        .map(|v| v.unsigned_abs() as usize)
+                        .collect::<Scope>()
+                        .into_iter()
+                        .collect()
+                })
+                .collect();
+            let mut weights = vec![[one(), one()]; n];
+            weights[2] = [
+                (Rational::from(2), Rational::from(3)),
+                (Rational::from(-7), Rational::from(5)),
+            ];
+            let IsolatedAndFactors {
+                used,
+                gone,
+                factors: fs,
+                work,
+            } = isolated_and_factors(
+                &p,
+                &weights,
+                &scopes,
+                initial,
+                (Instant::now() + Duration::from_secs(1)).into(),
+            )
+            .unwrap();
+            if cert {
+                assert!(used.iter().all(|x| *x));
+                assert_eq!(
+                    gone.iter()
+                        .enumerate()
+                        .filter_map(|(i, &b)| b.then_some(i))
+                        .collect::<Vec<_>>(),
+                    [3]
+                );
+                assert_eq!(work, 4);
+                assert_eq!(fs.len(), 1);
+                assert_eq!(fs[0].scope, [1, 2]);
+                assert_eq!(
+                    fs[0].values,
+                    vec![
+                        Some(weights[2][0].clone()),
+                        Some(weights[2][0].clone()),
+                        Some(weights[2][1].clone()),
+                        Some(weights[2][0].clone())
+                    ]
+                );
+            } else {
+                assert!(
+                    fs.is_empty() && work == 0 && !used.contains(&true) && !gone.contains(&true)
+                );
+            }
+        };
+        verify("2 -3 0\n-2 1 3 0\n-3 -1 0\n", 3, true, 16);
+        verify("2 -3 0\n-2 1 3 0\n-3 -1 0\n3 4 0\n", 4, false, 20);
+        verify("2 -3 0\n-2 1 3 0\n-3 -1 0\n", 3, false, LIVE - 3);
+        verify("2 -3 0\n-2 1 3 0\n", 3, false, 16);
+    }
+
     use super::*;
 
     // Diagnostic only: re-run the exact local prefix with a bounded step cap.
@@ -2313,4 +2551,14 @@ mod tests {
             assert_eq!(a.count.im, expected.count.im);
         }
     }
+}
+
+#[cfg(all(test, feature = "m1-peak-reuse"))]
+#[test]
+fn m1_peak_reuse_requires_peak_and_structural_pressure() {
+    let cap = (32 * 1024 * 1024) / std::mem::size_of::<Cell<C>>();
+    assert!(!m1_peak_allowed(cap - 1, cap - 1, 0, 0)); // below policy
+    assert!(!m1_peak_allowed(cap + 1, cap - 1, 1, 0)); // not at planned peak
+    assert!(m1_peak_allowed(cap, cap - 5, 3, 2)); // exactly at big peak
+    assert!(m1_peak_allowed(usize::MAX, usize::MAX - 1, 1, 1)); // bounded computation
 }

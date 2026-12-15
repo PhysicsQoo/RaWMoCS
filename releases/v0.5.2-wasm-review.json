@@ -1,0 +1,8 @@
+{
+  "status": "APPROVED_FOR_REDISTRIBUTION",
+  "version": "0.5.2",
+  "revision": "87e758fda35653ad4aad1b1005a3396a2f9c7c8e",
+  "review_reference": "Maintainer explicit redistribution, merge and release approval in release conversation on 2026-12-15 17:43 Asia/Taipei, revision 87e758fda35653ad4aad1b1005a3396a2f9c7c8e, tree 412381b07a2006950effb982b6775dfac062829a, admission run 49502911439, native wheel manifest SHA256 e40fa066d7938126d1a6c8577e777b4f7a88d0edeb4920b5e80ff4b062edac05, WASM artifact 16860169358 ZIP sha256:779138f9c0f134bdfefffd7157d774023a9787247e182f9f92b5ff0c383fda2e; contingent on final immutable publication checks.",
+  "candidate_digest": "sha256:779138f9c0f134bdfefffd7157d774023a9787247e182f9f92b5ff0c383fda2e",
+  "scope": "binary-corresponding-source-licenses"
+}

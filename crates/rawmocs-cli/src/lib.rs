@@ -890,9 +890,21 @@ pub struct SolveDiagnostics {
     pub prejoin: Option<PrejoinStats>,
     pub binary: Option<BinaryStats>,
     legacy_stderr: bool,
+    #[cfg(feature = "m1-peak-reuse")]
+    oneshot_cli_peak_reuse: bool,
 }
 
 impl SolveDiagnostics {
+    fn one_shot_cli() -> Self {
+        let diagnostics = Self::legacy();
+        #[cfg(feature = "m1-peak-reuse")]
+        let diagnostics = Self {
+            oneshot_cli_peak_reuse: true,
+            ..diagnostics
+        };
+        diagnostics
+    }
+
     fn legacy() -> Self {
         Self {
             legacy_stderr: true,
@@ -1046,7 +1058,7 @@ pub fn solve_file_cli(
             timeout_ms,
             large_general,
         },
-        SolveDiagnostics::legacy(),
+        SolveDiagnostics::one_shot_cli(),
         None,
     )
 }
@@ -1709,4 +1721,12 @@ mod tests {
             assert!(parse_emitted(raw, 200).is_err());
         }
     }
+}
+
+#[cfg(all(test, feature = "m1-peak-reuse"))]
+#[test]
+fn m1_peak_reuse_stays_in_cli() {
+    assert!(!SolveDiagnostics::default().oneshot_cli_peak_reuse);
+    assert!(!SolveDiagnostics::legacy().oneshot_cli_peak_reuse);
+    assert!(SolveDiagnostics::one_shot_cli().oneshot_cli_peak_reuse);
 }

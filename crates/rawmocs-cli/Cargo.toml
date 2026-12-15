@@ -26,6 +26,7 @@ isolated-and-research = []
 experimental-add-evaluation = []
 # Research-only opt-in; default solver behavior is unchanged.
 m1-last-use-reuse = []
+m1-peak-reuse = ["m1-last-use-reuse"]
 m2-buffer-reuse = ["m1-last-use-reuse"]
 
 [dependencies]

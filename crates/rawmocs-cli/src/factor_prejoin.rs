@@ -22,6 +22,16 @@ const DECIMAL_EXPONENT_MAX: i32 = 4096;
 type Scope = BTreeSet<usize>;
 type R = (Rational, Rational);
 type Cell<T> = Option<T>;
+// Experimental policy: constrain M1 reuse to an operation at the recorded
+// replay peak, and only for structurally large plans. This byte count is
+// the dense slot footprint, not a heap/RSS estimate or a resource limit.
+#[cfg(feature = "m1-peak-reuse")]
+fn m1_peak_allowed(peak: usize, live: usize, size: usize, extra: usize) -> bool {
+    const MIN_SLOT_BYTES: usize = 32 * 1024 * 1024;
+    live.saturating_add(size).saturating_add(extra) == peak
+        && peak.saturating_mul(std::mem::size_of::<Cell<C>>()) >= MIN_SLOT_BYTES
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Factor<T> {
     scope: Vec<usize>,
@@ -1381,13 +1391,24 @@ fn execute_impl_diagnostic<const BINARY: bool>(
         // (or two cells for its pivot) for each output assignment. Only after
         // both branches have been evaluated may these cells be moved.
         #[cfg(feature = "m1-last-use-reuse")]
-        let donor = bucket.iter().position(|f| {
-            f.scope
-                .iter()
-                .copied()
-                .filter(|&v| Some(v) != op.pivot)
-                .eq(op.out.iter().copied())
-        });
+        let donor = {
+            #[cfg(feature = "m1-peak-reuse")]
+            let enabled = diagnostics.oneshot_cli_peak_reuse
+                && m1_peak_allowed(p.cost.peak, live, size, p.extra);
+            #[cfg(not(feature = "m1-peak-reuse"))]
+            let enabled = true;
+            if enabled {
+                bucket.iter().position(|f| {
+                    f.scope
+                        .iter()
+                        .copied()
+                        .filter(|&v| Some(v) != op.pivot)
+                        .eq(op.out.iter().copied())
+                })
+            } else {
+                None
+            }
+        };
         // Exact-size pivot-independent donor: its index equals the output
         // index. Both branch reads finish before that slot is overwritten.
         // No retained excess capacity, no shrink or extra table allocation.
@@ -2530,4 +2551,14 @@ mod tests {
             assert_eq!(a.count.im, expected.count.im);
         }
     }
+}
+
+#[cfg(all(test, feature = "m1-peak-reuse"))]
+#[test]
+fn m1_peak_reuse_requires_peak_and_structural_pressure() {
+    let cap = (32 * 1024 * 1024) / std::mem::size_of::<Cell<C>>();
+    assert!(!m1_peak_allowed(cap - 1, cap - 1, 0, 0)); // below policy
+    assert!(!m1_peak_allowed(cap + 1, cap - 1, 1, 0)); // not at planned peak
+    assert!(m1_peak_allowed(cap, cap - 5, 3, 2)); // exactly at big peak
+    assert!(m1_peak_allowed(usize::MAX, usize::MAX - 1, 1, 1)); // bounded computation
 }

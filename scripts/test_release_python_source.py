@@ -60,7 +60,7 @@ def pack(files):
             t.addfile(info, io.BytesIO(data))
     return out.getvalue()
 
-def assets_fixture(extra=None):
+def assets_fixture(extra=None, *, display_name=b"rawmocs"):
     source = {
         "LICENSE": b"MIT",
         "pyproject.toml": b'[project]\nname = "rawmocs"\nversion = "0.3.0"\nrequires-python = ">=3.12,<3.13"\n',
@@ -70,8 +70,9 @@ def assets_fixture(extra=None):
         "crates/rawmocs-python/Cargo.lock": b"binding-lock",
         "python/rawmocs/__init__.py": b"source",
     }
+    source["pyproject.toml"] = source["pyproject.toml"].replace(b'name = "rawmocs"', b'name = "' + display_name + b'"')
     files = dict(source)
-    files["PKG-INFO"] = b"Name: rawmocs\nVersion: 0.3.0\nRequires-Python: >=3.12,<3.13\n\n"
+    files["PKG-INFO"] = b"Name: " + display_name + b"\nVersion: 0.3.0\nRequires-Python: >=3.12,<3.13\n\n"
     if extra:
         files.update(extra)
     blob = pack(files)
@@ -98,6 +99,10 @@ def assets_fixture(extra=None):
 class SourceAssetTests(unittest.TestCase):
     def test_valid_sdist(self):
         verify_python_assets(*assets_fixture())
+    def test_sdist_display_name_matches_source_without_renaming_archive(self):
+        verify_python_assets(*assets_fixture(display_name=b"RaWMoCS"))
+        with self.assertRaisesRegex(ValueError, "sdist metadata mismatch"):
+            verify_python_assets(*assets_fixture({"PKG-INFO": b"Name: rawmocs\nVersion: 0.3.0\nRequires-Python: >=3.12,<3.13\n\n"}, display_name=b"RaWMoCS"))
     def test_wrong_digest(self):
         r, assets = assets_fixture()
         r["python_source_sha256"] = "c" * 64

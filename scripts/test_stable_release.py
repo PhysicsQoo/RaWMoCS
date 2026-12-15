@@ -50,7 +50,7 @@ class StableReleaseTests(unittest.TestCase):
         from io import BytesIO
         from zipfile import ZipFile
         v = self.v
-        metadata = f"Name: rawmocs\nVersion: {v}\n".encode()
+        metadata = f"Name: RaWMoCS\nVersion: {v}\n".encode()
         link = b"Project-URL: Corresponding Source, https://github.com/PhysicsQoo/RaWMoCS/releases\n"
         def payload(wheel_metadata):
             raw = BytesIO()
@@ -59,7 +59,8 @@ class StableReleaseTests(unittest.TestCase):
             return {f"rawmocs-{v}-cp312-cp312-{p}.whl": raw.getvalue() for p in PLATFORMS} | {f"rawmocs-{v}.tar.gz": b"fixture"}
         with patch("stable_release.archive_files", return_value={"PKG-INFO": metadata + link}):
             verify_pypi_metadata(self.r, payload(metadata + link))
-            for m in (metadata, metadata + link + link, metadata.replace(b"rawmocs", b"other") + link):
+            for m in (metadata, metadata + link + link, metadata.replace(b"RaWMoCS", b"other") + link,
+                      metadata.replace(b"RaWMoCS", b"rawmocs") + link):
                 with self.assertRaises(ValueError):
                     verify_pypi_metadata(self.r, payload(m))
         with patch("stable_release.archive_files", return_value={"PKG-INFO": metadata}):

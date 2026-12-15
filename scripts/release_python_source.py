@@ -78,12 +78,12 @@ def verify_python_assets(r, assets):
     project = tomllib.loads(files["pyproject.toml"].decode())["project"]
     binding = tomllib.loads(files["crates/rawmocs-python/Cargo.toml"].decode())
     cli = tomllib.loads(files["crates/rawmocs-cli/Cargo.toml"].decode())
-    require(project["name"] == "rawmocs" and project["version"] == version
+    require(project["name"] in ("rawmocs", "RaWMoCS") and project["version"] == version
             and binding["package"]["version"] == cli["package"]["version"] == version
             and binding["dependencies"]["rawmocs_mpfr"]["version"] == "=" + version
             and project["requires-python"] == ">=3.12,<3.13", "release identity mismatch")
     m = BytesParser().parsebytes(files["PKG-INFO"])
-    require(m.get_all("Name") == ["rawmocs"] and m.get_all("Version") == [version]
+    require(m.get_all("Name") == [project["name"]] and m.get_all("Version") == [version]
             and len(m.get_all("Requires-Python", [])) == 1
             and set(m["Requires-Python"].replace(" ", "").split(",")) == {">=3.12", "<3.13"},
             "sdist metadata mismatch")

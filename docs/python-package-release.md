@@ -44,3 +44,8 @@ approved request only once the registry comparison is consistent. Full
 cross-channel acceptance requires exact PyPI readback as well as the
 existing GitHub, crates.io, WASM and CLI receipts. This does not change the
 QuPRS pin or constitute separate solver admission.
+
+The first PyPI publication must carry the distribution metadata name
+`RaWMoCS` to match the repository. Package lookup, artifact filenames, and
+the Python import remain normalized to `rawmocs`. Check the live display
+after publication; do not rename or modify admitted artifacts.

@@ -1125,12 +1125,47 @@ fn no_cut_reuse_enabled() -> bool {
     std::env::var("RAWMOCS_PILOT_NO_CUT_REUSE").as_deref() == Ok("1")
 }
 
+#[cfg(test)]
+thread_local! { static PILOT_SORT_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
+
+fn rank_two_cut(fs: &[Factor<R>], nodes: &Scope) -> Vec<usize> {
+    #[cfg(test)]
+    PILOT_SORT_CALLS.with(|c| c.set(c.get() + 1));
+    let mut high: Vec<_> = nodes.iter().copied().collect();
+    high.sort_by_key(|v| {
+        let nb: Scope = fs
+            .iter()
+            .filter(|f| f.scope.contains(v))
+            .flat_map(|f| f.scope.iter().copied())
+            .filter(|u| u != v)
+            .collect();
+        (usize::MAX - nb.len(), *v)
+    });
+    high.truncate(12);
+    high
+}
+
 fn choose(
     fs: &[Factor<R>],
     nodes: &Scope,
     scalar: &Cell<R>,
     local: &Cost,
     d: Control<'_>,
+) -> Result<Selected, String> {
+    #[cfg(test)]
+    { return choose_with_sort(fs, nodes, scalar, local, d,
+        std::env::var("RAWMOCS_PILOT_LAZY_SORT").as_deref() == Ok("1")); }
+    #[cfg(not(test))]
+    choose_with_sort(fs, nodes, scalar, local, d, false)
+}
+
+fn choose_with_sort(
+    fs: &[Factor<R>],
+    nodes: &Scope,
+    scalar: &Cell<R>,
+    local: &Cost,
+    d: Control<'_>,
+    lazy: bool,
 ) -> Result<Selected, String> {
     #[cfg(test)]
     let borrow_no_cut = if no_cut_reuse_enabled() {
@@ -1147,26 +1182,25 @@ fn choose(
         false
     };
     let retained = fs.iter().map(|f| f.values.len()).sum::<usize>();
-    let mut high: Vec<_> = nodes.iter().copied().collect();
-    high.sort_by_key(|v| {
-        let nb: Scope = fs
-            .iter()
-            .filter(|f| f.scope.contains(v))
-            .flat_map(|f| f.scope.iter().copied())
-            .filter(|u| u != v)
-            .collect();
-        (usize::MAX - nb.len(), *v)
-    });
-    high.truncate(12);
+    let eager = (!lazy).then(|| rank_two_cut(fs, nodes));
     for n in 0..=2 {
         let candidates: Vec<Vec<usize>> = match n {
             0 => vec![vec![]],
             1 => nodes.iter().map(|&v| vec![v]).collect(),
-            _ => high
-                .iter()
-                .enumerate()
-                .flat_map(|(i, &v)| high.iter().skip(i + 1).map(move |&u| vec![v, u]))
-                .collect(),
+            _ => {
+                deadline(d)?;
+                let ranked;
+                let high = if let Some(high) = eager.as_ref() {
+                    high
+                } else {
+                    ranked = rank_two_cut(fs, nodes);
+                    &ranked
+                };
+                high.iter()
+                    .enumerate()
+                    .flat_map(|(i, &v)| high.iter().skip(i + 1).map(move |&u| vec![v, u]))
+                    .collect()
+            }
         };
         let mut best: Option<Selected> = None;
         for cuts in candidates {
@@ -2793,4 +2827,52 @@ fn no_cut_borrow_preserves_scalar_and_cap_fallback() -> Result<(), String> {
         ));
     }
     Ok(())
+}
+
+#[test]
+fn lazy_sort_preserves_cut_order_cost_and_complex_count() {
+    fn run(k: usize, lazy: bool) -> (Selected, usize) {
+        let n = if k == 0 { 4 } else { WIDTH + 1 + 2*k };
+        let nodes: Scope = (1..=n).collect();
+        let first = k + 1;
+        let mut fs: Vec<_> = (first..=n)
+            .flat_map(|v| (v+1..=n).map(move |u| (v,u)))
+            .map(|(v,u)| Factor {
+                scope: (1..=k).chain([v,u]).collect(),
+                values: (0usize..1 << (k+2)).map(|m| {
+                    let parity = (m & ((1 << k)-1)).count_ones() % 2;
+                    (m & (1 << (k + parity as usize)) != 0).then(one)
+                }).collect(),
+            }).collect();
+        fs.extend((1..=k).map(|v| Factor {
+            scope: vec![v], values: vec![Some(one()),
+                Some((Rational::from(-2), Rational::from(3)))],
+        }));
+        let d = Control::from(Instant::now() + Duration::from_secs(6));
+        PILOT_SORT_CALLS.with(|c| c.set(0));
+        let sel = choose_with_sort(&fs,&nodes,&Some(one()),&Cost::default(),d,lazy).unwrap();
+        let calls = PILOT_SORT_CALLS.with(|c| c.get());
+        let (cuts,plans,cost) = &sel;
+        assert_eq!(cuts, &(1..=k).collect::<Vec<_>>());
+        assert_eq!(plans.len(),1 << k);
+        assert!(cost.work <= WORK && cost.peak <= LIVE && cost.width <= WIDTH);
+        let mut total = None;
+        for (i,plan) in plans.iter().enumerate() {
+            let (ls,scalar)=restrict(&fs,&Some(one()),cuts,i).unwrap();
+            let n = execute_impl::<false>(ls,scalar,plan,100,d).unwrap();
+            total=cadd(total,n);
+        }
+        let total=total.unwrap();
+        // Each full selector assignment forces all but one data bit.
+        let exact=match k {0=>(2,0),1=>(-2,6),_=>(-16,-12)};
+        assert_eq!((total.re,total.im),(Float::with_val(100,exact.0),Float::with_val(100,exact.1)));
+        (sel,calls)
+    }
+    for k in 0..=2 {
+        let (eager,ec)=run(k,false);
+        let (lazy,lc)=run(k,true);
+        assert_eq!(eager,lazy,"full plan, pivot order and resource bounds at {k}-cut");
+        assert_eq!(ec,1);
+        assert_eq!(lc,usize::from(k==2), "unnecessary 2-cut ranking for {k}-cut");
+    }
 }

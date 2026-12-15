@@ -2748,3 +2748,49 @@ fn no_cut_shapes_match_materialized_restriction() -> Result<(), String> {
         materialized.iter().map(|f|f.values.len()).sum::<usize>(),s!=scalar,cuts.len());
     Ok(())
 }
+
+#[test]
+fn no_cut_borrow_preserves_scalar_and_cap_fallback() -> Result<(), String> {
+    let d = Control::from(Instant::now() + Duration::from_secs(6));
+    let nodes = Scope::from([1]);
+    let z = |re, im| (Rational::from(re), Rational::from(im));
+    let live = Factor { scope: vec![1], values: vec![Some(one()), Some(z(1, 1))] };
+    // A constant along an axis is a scalar for planning, even if its input
+    // scope is not empty. Summing the live axis still counts both assignments.
+    let cases = [
+        (vec![], Some(z(2, 3)), Some(z(1, 8))),
+        (vec![1], Some(z(2, 3)), Some(z(1, 8))),
+        (vec![1], Some(z(0, 0)), Some(z(0, 0))),
+        (vec![1], None, None),
+    ];
+    for (scope, constant, expected) in cases {
+        let fs = vec![
+            live.clone(),
+            Factor { values: vec![constant; 1 << scope.len()], scope },
+        ];
+        let (cuts, leaves, _) = choose(&fs, &nodes, &Some(one()), &Cost::default(), d)?;
+        assert!(cuts.is_empty());
+        assert_eq!(leaves.len(), 1);
+        let (leaf, scalar) = restrict(&fs, &Some(one()), &[], 0)?;
+        let observed = execute_impl::<false>(leaf, scalar, &leaves[0], 100, d)?;
+        assert_eq!(
+            observed.map(|c| (c.re, c.im)),
+            mpfr(expected, 100).map(|c| (c.re, c.im))
+        );
+    }
+    // Each input is individually legal. Multiplication during scalar folding
+    // exceeds the cap; the planner must reject rather than borrow past it.
+    let huge = (Rational::from(Integer::from(1) << (EXACT_BITS - 1)), Rational::from(0));
+    checked(huge.clone())?;
+    for scope in [vec![], vec![1]] {
+        let fs = vec![
+            live.clone(),
+            Factor { values: vec![Some(huge.clone()); 1 << scope.len()], scope },
+        ];
+        assert!(matches!(
+            choose(&fs, &nodes, &Some(z(2, 0)), &Cost::default(), d),
+            Err(ref message) if message == "exact local bit cap"
+        ));
+    }
+    Ok(())
+}

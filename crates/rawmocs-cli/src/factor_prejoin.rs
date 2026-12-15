@@ -341,7 +341,7 @@ fn local_frontier_policy<const PROFILE: bool, const ADJ: bool>(
 ) -> Result<Local, String> {
     local_frontier_diagnostic::<PROFILE, ADJ>(
         p,
-        raw,
+        PilotWeights::Text(raw),
         d,
         LocalPolicy {
             incremental,
@@ -476,9 +476,15 @@ fn isolated_and_factors(
     })
 }
 
+enum PilotWeights<'a> {
+    Text(&'a str),
+    #[cfg(test)]
+    Exact(Vec<[R; 2]>),
+}
+
 fn local_frontier_diagnostic<const PROFILE: bool, const ADJ: bool>(
     p: &Problem,
-    raw: &str,
+    raw: PilotWeights<'_>,
     d: Control<'_>,
     policy: LocalPolicy,
     diagnostics: &mut SolveDiagnostics,
@@ -504,6 +510,8 @@ fn local_frontier_diagnostic<const PROFILE: bool, const ADJ: bool>(
     if p.clauses.len() > 16_000 {
         return Err("source clause cap".into());
     }
+    let weights = match raw {
+        PilotWeights::Text(raw) => {
     let mut weights = vec![[one(), one()]; p.n];
     for line in raw.lines() {
         let a: Vec<_> = line.split_whitespace().collect();
@@ -513,6 +521,11 @@ fn local_frontier_diagnostic<const PROFILE: bool, const ADJ: bool>(
                 checked((decimal(a[4])?, decimal(a[5])?))?;
         }
     }
+            weights
+        }
+        #[cfg(test)]
+        PilotWeights::Exact(weights) => weights,
+    };
     let scopes: Vec<Vec<usize>> = p
         .clauses
         .iter()
@@ -1588,6 +1601,13 @@ pub(crate) fn solve_diagnostic(
     frontier: bool,
     diagnostics: &mut SolveDiagnostics,
 ) -> Result<Outcome, String> {
+    solve_ingress(p, PilotWeights::Text(raw), bits, d, frontier, diagnostics)
+}
+
+fn solve_ingress(
+    p: &Problem, raw: PilotWeights<'_>, bits: u32, d: Control<'_>,
+    frontier: bool, diagnostics: &mut SolveDiagnostics,
+) -> Result<Outcome, String> {
     let start = Instant::now();
     let planning_budget =
         (d.deadline.saturating_duration_since(start) * 2 / 3).min(Duration::from_secs(30));
@@ -2561,4 +2581,83 @@ fn m1_peak_reuse_requires_peak_and_structural_pressure() {
     assert!(!m1_peak_allowed(cap + 1, cap - 1, 1, 0)); // not at planned peak
     assert!(m1_peak_allowed(cap, cap - 5, 3, 2)); // exactly at big peak
     assert!(m1_peak_allowed(usize::MAX, usize::MAX - 1, 1, 1)); // bounded computation
+}
+
+#[cfg(test)]
+#[test]
+#[ignore = "requires a separately pinned fixture and running budget"]
+fn structural_high_side_handoff_pilot() -> Result<(),String> {
+    use std::fmt::Write;
+    let file=std::env::var("RAWMOCS_PILOT_CNF").expect("input fixture");
+    let raw=std::fs::read_to_string(file).unwrap();
+    let mut lines=raw.lines();
+    let head: Vec<_> = lines.next().unwrap().split_whitespace().collect();
+    assert_eq!(&head[..2], ["p","cnf"]);
+    let n=head[2].parse::<usize>().unwrap();
+    let declared=head[3].parse::<usize>().unwrap();
+    assert!((1..=4096).contains(&n) && (2000..=16000).contains(&declared));
+    assert_eq!(lines.next().unwrap(),"c t wmc");
+    let mut rows=Vec::new();
+    let mut clauses=Vec::new();
+    for line in lines {
+        let t:Vec<_>=line.split_whitespace().collect();
+        assert_eq!(t.last(),Some(&"0"));
+        if t[0]=="c" {assert!(clauses.is_empty()); assert_eq!(&t[..3],["c","p","weight"]); assert_eq!(t.len(),7);
+            rows.push((t[3].parse::<i32>().unwrap(),t[4],t[5]));
+        } else {
+            clauses.push(t[..t.len()-1].iter().map(|l|l.parse::<i32>().unwrap()).collect::<Vec<_>>());
+        }
+    }
+    fn encode(n:usize, rows:&[(i32,&str,&str)],clauses:&[Vec<i32>])->String {
+        let mut out=format!("p cnf {n} {}\nc t wmc\n", clauses.len());
+        for (l,r,i) in rows {writeln!(out,"c p weight {l} {r} {i} 0").unwrap();}
+        for c in clauses {for l in c {write!(out,"{l} ").unwrap();} out.push_str("0\n");}
+        out
+    }
+    assert!(raw.split_whitespace().eq(encode(n,&rows,&clauses).split_whitespace()));
+    assert_eq!(clauses.len(),declared);
+    let mut previous=None;
+    for round in 0..7 {
+        for direct in if round%2==0 {[false,true]} else {[true,false]} {
+            let start=Instant::now();
+            let control=Control{deadline:start+Duration::from_secs(6),token:None};
+            let cs=clauses.clone();
+            let mut diag=SolveDiagnostics::default();
+            let (answer, ingress, serialization)=if direct {
+                let mut weight=vec![[one(),one()];n];
+                let mut seen=vec![[false;2];n];
+                let mut canonical_bytes=format!("p cnf {n} {declared}\nc t wmc\n").len();
+                let len=|x:i32| x.unsigned_abs().checked_ilog10().unwrap_or(0) as usize+1+usize::from(x<0);
+                for c in &cs {
+                    deadline(control)?;
+                    canonical_bytes+=2;
+                    for &l in c {assert!((1..=n).contains(&(l.unsigned_abs() as usize)));canonical_bytes+=len(l)+1;}
+                }
+                for &(l,r,i) in &rows {
+                    deadline(control)?;
+                    let j=(l.unsigned_abs()-1) as usize;
+                    let k=usize::from(l>0); assert!(j<n && !seen[j][k]);seen[j][k]=true;
+                    canonical_bytes+="c p weight    0\n".len()+len(l)+r.len()+i.len();
+                    weight[j][k]=checked((decimal(r)?,decimal(i)?))?;
+                }
+                assert!(canonical_bytes<=2_000_000);
+                let ingress=start.elapsed().as_nanos();
+                let p=Problem{n,clauses:cs,weights:Vec::new()};
+                (solve_ingress(&p,PilotWeights::Exact(weight),100,control,false,&mut diag)?,ingress,0)
+            } else {
+                let raw=encode(n,&rows,&cs);
+                let serialization=start.elapsed().as_nanos();
+                let p=super::parse_emitted_control(&raw,100,None)?;
+                let ingress=start.elapsed().as_nanos();
+                (solve_ingress(&p,PilotWeights::Text(&raw),100,control,false,&mut diag)?,ingress,serialization)
+            };
+            deadline(control)?;
+            let elapsed=start.elapsed().as_nanos();
+            let pair=(answer.sat,answer.count.re.to_string_radix(16,None),answer.count.im.to_string_radix(16,None));
+            if let Some(ref before)=previous {assert_eq!(before,&pair);} else {previous=Some(pair);}
+            let st=diag.prejoin.unwrap();
+            println!("PILOT round={round} direct={direct} full={elapsed} ingress={ingress} serialize={serialization} local={} choose={} restrict={} execute={} work={} peak={} sat={} real={} imag={}",st.local_ns,st.choose_ns,st.restrict_ns,st.execute_ns,st.work,st.peak,answer.sat,answer.count.re.to_string_radix(10,Some(34)),answer.count.im.to_string_radix(10,Some(34)));
+        }
+    }
+    Ok(())
 }

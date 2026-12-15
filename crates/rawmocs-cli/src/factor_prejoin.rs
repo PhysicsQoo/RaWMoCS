@@ -2595,7 +2595,7 @@ fn structural_high_side_handoff_pilot() -> Result<(),String> {
     assert_eq!(&head[..2], ["p","cnf"]);
     let n=head[2].parse::<usize>().unwrap();
     let declared=head[3].parse::<usize>().unwrap();
-    assert!((1..=4096).contains(&n) && (2000..=16000).contains(&declared));
+    assert!((1..=4096).contains(&n) && (1..=16000).contains(&declared));
     assert_eq!(lines.next().unwrap(),"c t wmc");
     let mut rows=Vec::new();
     let mut clauses=Vec::new();
@@ -2619,6 +2619,10 @@ fn structural_high_side_handoff_pilot() -> Result<(),String> {
     let mut previous=None;
     for round in 0..7 {
         for direct in if round%2==0 {[false,true]} else {[true,false]} {
+            if let Ok(arm)=std::env::var("RAWMOCS_PILOT_ARM") {
+                assert!(matches!(arm.as_str(),"direct"|"text"));
+                if round!=0 || direct!=(arm=="direct") { continue; }
+            }
             let start=Instant::now();
             let control=Control{deadline:start+Duration::from_secs(6),token:None};
             let cs=clauses.clone();

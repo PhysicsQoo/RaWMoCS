@@ -1442,6 +1442,219 @@ fn execute_impl<const BINARY: bool>(
     execute_impl_diagnostic::<BINARY>(fs, scalar, p, bits, d, &mut SolveDiagnostics::legacy())
 }
 
+// Narrow E→E prototype: every producer output axis is either a consumer
+// output axis or the consumer pivot. This is a bijection, not just a
+// shape heuristic. A producer cell is evaluated exactly once.
+fn adjacent_ee_slot(a: &Op, b: &Op, min_cells: usize) -> Option<usize> {
+    let (Some(x), Some(y)) = (a.pivot, b.pivot) else {
+        return None;
+    };
+    if x == y
+        || a.out.len() > WIDTH
+        || (1usize << a.out.len()) < min_cells
+        || a.out.len() != b.out.len() + 1
+        || !a
+            .out
+            .iter()
+            .copied()
+            .filter(|&u| u != y)
+            .eq(b.out.iter().copied())
+    {
+        return None;
+    }
+    let mut hits = b.ids.iter().enumerate().filter(|(_, id)| **id == a.dst);
+    let (slot, _) = hits.next()?;
+    hits.next().is_none().then_some(slot)
+}
+
+struct EeCursor {
+    index: usize,
+    producer_pivot: usize,
+    consumer_pivot: usize,
+    flips: Vec<usize>,
+}
+impl EeCursor {
+    fn new(scope: &[usize], out: &[usize], x: usize, y: usize) -> Result<Self, String> {
+        let mut cursor = Self {
+            index: 0,
+            producer_pivot: 0,
+            consumer_pivot: 0,
+            flips: vec![0; out.len()],
+        };
+        for (j, &v) in scope.iter().enumerate() {
+            let bit = 1 << j;
+            if v == x {
+                cursor.producer_pivot = bit;
+            } else if v == y {
+                cursor.consumer_pivot = bit;
+            } else {
+                cursor.flips[out.binary_search(&v).map_err(|_| "fusion scope")?] = bit;
+            }
+        }
+        for i in 1..out.len() {
+            cursor.flips[i] ^= cursor.flips[i - 1];
+        }
+        Ok(cursor)
+    }
+    fn at(&self, x: bool, y: bool) -> usize {
+        self.index
+            | if x { self.producer_pivot } else { 0 }
+            | if y { self.consumer_pivot } else { 0 }
+    }
+}
+
+type EeSlot = (Option<Factor<C>>, EeCursor);
+fn ee_branch<const BINARY: bool>(
+    bucket: &[EeSlot],
+    x: bool,
+    y: bool,
+    fused: Option<&C>,
+    out: &mut C,
+    scratch: &mut Scratch,
+) -> bool {
+    let operands = bucket.iter().map(|(factor, cursor)| match factor {
+        Some(f) => f.values[cursor.at(x, y)].as_ref(),
+        None => fused,
+    });
+    if BINARY && bucket.len() == 2 {
+        let mut ops = operands;
+        if let (Some(a), Some(b)) = (ops.next().flatten(), ops.next().flatten()) {
+            scratch.multiply_pair(out, a, b);
+            return true;
+        }
+        return false;
+    }
+    out.re.assign(1);
+    out.im.assign(0);
+    for v in operands {
+        let Some(v) = v else { return false };
+        scratch.multiply(out, v);
+    }
+    true
+}
+
+fn ee_sum<'a>(a: bool, b: bool, left: &'a mut C, right: &'a C) -> Option<&'a C> {
+    match (a, b) {
+        (true, true) => {
+            left.re += &right.re;
+            left.im += &right.im;
+            Some(left)
+        }
+        (true, false) => Some(left),
+        (false, true) => Some(right),
+        _ => None,
+    }
+}
+
+fn charge_execution(
+    cost: &mut Cost,
+    op: &Op,
+    size: usize,
+    live: usize,
+    extra: usize,
+) -> Result<(), String> {
+    cost.peak = cost.peak.max(live + size + extra);
+    if op.pivot.is_some() {
+        cost.width = cost.width.max(op.out.len());
+        cost.work += 2 * size * op.ids.len();
+    } else {
+        cost.joins += 1;
+        cost.work += 2 * size;
+    }
+    if cost.work > WORK || cost.peak > LIVE || cost.width > WIDTH {
+        return Err("execution cap".into());
+    }
+    Ok(())
+}
+
+fn stream_adjacent_ee<const BINARY: bool>(
+    a: &Op,
+    b: &Op,
+    slot: usize,
+    tables: &mut BTreeMap<usize, Factor<C>>,
+    bits: u32,
+    d: Control<'_>,
+    recycle: &mut Vec<C>,
+    recycle_cap: usize,
+) -> Result<(Factor<C>, usize, usize), String> {
+    let (x, y) = (a.pivot.unwrap(), b.pivot.unwrap());
+    let mut producer = a
+        .ids
+        .iter()
+        .map(|id| {
+            let f = tables.remove(id).ok_or("execution owner")?;
+            let cursor = EeCursor::new(&f.scope, &b.out, x, y)?;
+            Ok((Some(f), cursor))
+        })
+        .collect::<Result<Vec<EeSlot>, String>>()?;
+    let mut consumer = b
+        .ids
+        .iter()
+        .enumerate()
+        .map(|(i, id)| {
+            if i == slot {
+                return Ok((None, EeCursor::new(&[], &b.out, x, y)?));
+            }
+            let f = tables.remove(id).ok_or("execution owner")?;
+            let cursor = EeCursor::new(&f.scope, &b.out, x, y)?;
+            Ok((Some(f), cursor))
+        })
+        .collect::<Result<Vec<EeSlot>, String>>()?;
+    let consumed = |slots: &[EeSlot]| {
+        slots
+            .iter()
+            .filter_map(|(f, _)| f.as_ref())
+            .map(|f| f.values.len())
+            .sum::<usize>()
+    };
+    let (ca, cb) = (consumed(&producer), consumed(&consumer));
+    let mut scratch = Scratch::new(bits);
+    let (mut l, mut r, mut u, mut v) = (C::one(bits), C::one(bits), C::one(bits), C::one(bits));
+    let size = 1usize << b.out.len();
+    let mut values = Vec::with_capacity(size);
+    for m in 0..size {
+        // Two producer and one consumer cells per iteration; poll at least as
+        // often in logical cell count as the unfused executor.
+        if m % 1024 == 0 {
+            deadline(d)?;
+        }
+        let mut branch = |positive, out: &mut C| {
+            let i = ee_branch::<BINARY>(&producer, false, positive, None, &mut l, &mut scratch);
+            let j = ee_branch::<BINARY>(&producer, true, positive, None, &mut r, &mut scratch);
+            let cell = ee_sum(i, j, &mut l, &r);
+            ee_branch::<BINARY>(&consumer, false, positive, cell, out, &mut scratch)
+        };
+        let lo = branch(false, &mut u);
+        let hi = branch(true, &mut v);
+        values.push(ee_sum(lo, hi, &mut u, &v).map(|c| recycle_copy(recycle, c)));
+        if m + 1 < size {
+            let bit = (m + 1).trailing_zeros() as usize;
+            for (_, cursor) in producer.iter_mut().chain(consumer.iter_mut()) {
+                cursor.index ^= cursor.flips[bit];
+            }
+        }
+    }
+    for f in producer.into_iter().chain(consumer).filter_map(|(f, _)| f) {
+        if recycle.len() == recycle_cap {
+            break;
+        }
+        recycle.extend(
+            f.values
+                .into_iter()
+                .flatten()
+                .take(recycle_cap - recycle.len()),
+        );
+    }
+    Ok((
+        Factor {
+            scope: b.out.clone(),
+            values,
+        },
+        ca,
+        cb,
+    ))
+}
+
 fn execute_impl_diagnostic<const BINARY: bool>(
     fs: Vec<Factor<R>>,
     scalar: Cell<R>,
@@ -1449,6 +1662,21 @@ fn execute_impl_diagnostic<const BINARY: bool>(
     bits: u32,
     d: Control<'_>,
     diagnostics: &mut SolveDiagnostics,
+) -> Result<Cell<C>, String> {
+    let fusion = (!cfg!(feature = "m1-last-use-reuse")
+        && std::env::var_os("RAWMOCS_RESEARCH_EE_FUSION").is_some())
+    .then_some(131_072);
+    execute_impl_fusion::<BINARY>(fs, scalar, p, bits, d, diagnostics, fusion)
+}
+
+fn execute_impl_fusion<const BINARY: bool>(
+    fs: Vec<Factor<R>>,
+    scalar: Cell<R>,
+    p: &Plan,
+    bits: u32,
+    d: Control<'_>,
+    diagnostics: &mut SolveDiagnostics,
+    fusion_min_cells: Option<usize>,
 ) -> Result<Cell<C>, String> {
     if std::env::var_os("RAWMOCS_AUDIT_ADJACENT_MATERIALIZATION").is_some() {
         audit_adjacent_materialization(p);
@@ -1480,26 +1708,64 @@ fn execute_impl_diagnostic<const BINARY: bool>(
     let mut binary_visits = 0usize;
     let mut binary_join_visits = 0usize;
     let (mut left, mut right) = (C::one(bits), C::one(bits));
-    for op in &p.ops {
+    let mut ops = p.ops.iter().peekable();
+    while let Some(op) = ops.next() {
         deadline(d)?;
+        let size = 1usize << op.out.len();
+        if let (Some(min), Some(&next)) = (fusion_min_cells, ops.peek()) {
+            // Keep the original logical work/width/peak contract even when a
+            // table is avoided; do not admit work the old executor rejected.
+            let next_size = 1usize << next.out.len();
+            if live + next_size + p.extra + 2 <= p.cost.peak {
+                if let Some(slot) = adjacent_ee_slot(op, next, min) {
+                    charge_execution(&mut cost, op, size, live, p.extra)?;
+                    let ca = op
+                        .ids
+                        .iter()
+                        .map(|id| {
+                            tables
+                                .get(id)
+                                .map(|f| f.values.len())
+                                .ok_or("execution owner")
+                        })
+                        .sum::<Result<usize, _>>()?;
+                    charge_execution(&mut cost, next, next_size, live + size - ca, p.extra)?;
+                    let (out, consumed_a, consumed_b) = stream_adjacent_ee::<BINARY>(
+                        op,
+                        next,
+                        slot,
+                        &mut tables,
+                        bits,
+                        d,
+                        &mut recycle,
+                        recycle_cap,
+                    )?;
+                    debug_assert_eq!(ca, consumed_a);
+                    if BINARY {
+                        for (step, cells) in [(op, size), (next, next_size)] {
+                            if step.ids.len() == 2 {
+                                binary_ops += 1;
+                                binary_visits += 2 * cells;
+                            }
+                        }
+                    }
+                    live = live + next_size - consumed_a - consumed_b;
+                    tables.insert(next.dst, out);
+                    ops.next();
+                    if diagnostics.legacy_stderr {
+                        eprintln!("PREJOIN_EE_FUSION avoided_slots={size} producer_evaluations={size} consumer_cells={next_size}");
+                    }
+                    continue;
+                }
+            }
+        }
         #[allow(unused_mut)]
         let mut bucket: Vec<_> = op
             .ids
             .iter()
             .map(|i| tables.remove(i).ok_or("execution owner"))
             .collect::<Result<_, _>>()?;
-        let size = 1usize << op.out.len();
-        cost.peak = cost.peak.max(live + size + p.extra);
-        if op.pivot.is_some() {
-            cost.width = cost.width.max(op.out.len());
-            cost.work += 2 * size * bucket.len();
-        } else {
-            cost.joins += 1;
-            cost.work += 2 * size;
-        }
-        if cost.work > WORK || cost.peak > LIVE || cost.width > WIDTH {
-            return Err("execution cap".into());
-        }
+        charge_execution(&mut cost, op, size, live, p.extra)?;
         let mut indices = vec![0; bucket.len()];
         let mut pivots = vec![0; bucket.len()];
         let mut flips = Vec::new();
@@ -2921,5 +3187,127 @@ fn lazy_sort_preserves_cut_order_cost_and_complex_count() {
         assert_eq!(eager,lazy,"full plan, pivot order and resource bounds at {k}-cut");
         assert_eq!(ec,1);
         assert_eq!(lc,usize::from(k==2), "unnecessary 2-cut ranking for {k}-cut");
+    }
+}
+#[cfg(test)]
+mod adjacent_ee_fusion_tests {
+    use super::*;
+
+    fn plan() -> Plan {
+        Plan {
+            ops: vec![
+                Op {
+                    ids: vec![0, 1],
+                    dst: 3,
+                    out: vec![2, 3],
+                    pivot: Some(1),
+                },
+                Op {
+                    ids: vec![2, 3],
+                    dst: 4,
+                    out: vec![3],
+                    pivot: Some(2),
+                },
+                Op {
+                    ids: vec![4],
+                    dst: 5,
+                    out: vec![],
+                    pivot: Some(3),
+                },
+            ],
+            cost: Cost {
+                width: 2,
+                work: 26,
+                peak: 18,
+                joins: 0,
+            },
+            extra: 0,
+        }
+    }
+
+    #[test]
+    fn adjacent_ee_preserves_cells_and_exact_mpfr() {
+        let p = plan();
+        let values = [
+            None,
+            Some((Rational::from(0), Rational::from(0))),
+            Some(one()),
+            Some((
+                decimal("0.12345678901234567890123456789").unwrap(),
+                decimal("-0.375").unwrap(),
+            )),
+            Some((
+                decimal("-0.12345678901234567890123456789").unwrap(),
+                decimal("0.375").unwrap(),
+            )),
+        ];
+        for seed in 0..41 {
+            let mut i = seed;
+            let factors: Vec<_> = [vec![1, 3], vec![1, 2, 3], vec![2]]
+                .into_iter()
+                .map(|scope| {
+                    let values = (0..1usize << scope.len())
+                        .map(|_| {
+                            i = (19 * i + 13) % 107;
+                            values[i % values.len()].clone()
+                        })
+                        .collect();
+                    Factor { scope, values }
+                })
+                .collect();
+            fn check<const B: bool>(p: &Plan, fs: Vec<Factor<R>>, bits: u32) {
+                let d = (Instant::now() + Duration::from_secs(2)).into();
+                let mut g = SolveDiagnostics::legacy();
+                let a = execute_impl_fusion::<B>(fs.clone(), Some(one()), p, bits, d, &mut g, None)
+                    .unwrap();
+                let b =
+                    execute_impl_fusion::<B>(fs, Some(one()), p, bits, d, &mut g, Some(4)).unwrap();
+                assert_eq!(a.is_some(), b.is_some());
+                if let (Some(a), Some(b)) = (a, b) {
+                    assert_eq!(a.re, b.re);
+                    assert_eq!(a.im, b.im);
+                    assert_eq!(a.re.is_sign_negative(), b.re.is_sign_negative());
+                    assert_eq!(a.im.is_sign_negative(), b.im.is_sign_negative());
+                    assert_eq!(b.re.prec(), bits);
+                    assert_eq!(b.im.prec(), bits);
+                }
+            }
+            for bits in [53, 100, 432] {
+                check::<false>(&p, factors.clone(), bits);
+                check::<true>(&p, factors.clone(), bits);
+            }
+        }
+    }
+
+    #[test]
+    fn adjacent_ee_guard_and_deadline() {
+        let mut p = plan();
+        assert_eq!(adjacent_ee_slot(&p.ops[0], &p.ops[1], 4), Some(1));
+        assert_eq!(adjacent_ee_slot(&p.ops[0], &p.ops[1], 5), None);
+        p.ops[1].out.push(4);
+        assert_eq!(adjacent_ee_slot(&p.ops[0], &p.ops[1], 4), None);
+        p.ops[1].out.pop();
+        p.ops[1].ids.push(3);
+        assert_eq!(adjacent_ee_slot(&p.ops[0], &p.ops[1], 4), None);
+        p.ops[1].ids.pop();
+        let fs = [vec![1, 3], vec![1, 2, 3], vec![2]]
+            .into_iter()
+            .map(|scope| Factor {
+                values: vec![Some(one()); 1 << scope.len()],
+                scope,
+            })
+            .collect();
+        assert!(execute_impl_fusion::<false>(
+            fs,
+            Some(one()),
+            &p,
+            53,
+            (Instant::now() - Duration::from_millis(1)).into(),
+            &mut SolveDiagnostics::legacy(),
+            Some(4)
+        )
+        .err()
+        .unwrap()
+        .contains("deadline"));
     }
 }

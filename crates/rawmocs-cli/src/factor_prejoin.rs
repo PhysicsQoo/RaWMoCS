@@ -864,6 +864,50 @@ struct Plan {
     cost: Cost,
     extra: usize,
 }
+// Research-only lifetime audit; never changes the selected plan or arithmetic.
+fn audit_adjacent_materialization(p: &Plan) {
+    let total_cells = p.ops.iter().map(|op| 1usize << op.out.len()).sum::<usize>();
+    let mut count = [0usize; 4];
+    let mut cells = [0usize; 4];
+    let mut last_two = (0usize, 0usize);
+    let mut top = Vec::new();
+    let mut last_two_join_elim = (0usize, 0usize);
+    for (i, pair) in p.ops.windows(2).enumerate() {
+        let (a, b) = (&pair[0], &pair[1]);
+        let adjacent_single_use = b.ids.iter().filter(|&&id| id == a.dst).count() == 1;
+        let injective_outputs = b.out.iter().all(|v| a.out.binary_search(v).is_ok());
+        let mut weight = 0;
+        let mut join_elim_weight = 0;
+        if adjacent_single_use && injective_outputs {
+            let cls = 2 * usize::from(a.pivot.is_some()) + usize::from(b.pivot.is_some());
+            weight = 1usize << a.out.len();
+            top.push((weight, i, a, b));
+            count[cls] += 1;
+            cells[cls] += weight;
+            if cls == 1 {
+                join_elim_weight = weight;
+            }
+        }
+        last_two = (last_two.1, last_two.1.max(last_two.0 + weight));
+        last_two_join_elim = (
+            last_two_join_elim.1,
+            last_two_join_elim.1.max(last_two_join_elim.0 + join_elim_weight),
+        );
+    }
+    top.sort_unstable_by_key(|(weight, i, _, _)| (std::cmp::Reverse(*weight), *i));
+    for (weight, i, a, b) in top.into_iter().take(4) {
+        eprintln!(
+            "INTERMEDIATE_EDGE producer={} consumer={} cells={} widths={}/{} bucket={}/{} pivots={:?}/{:?} producer_in_consumer_slot={:?}",
+            i, i + 1, weight, a.out.len(), b.out.len(), a.ids.len(), b.ids.len(),
+            a.pivot, b.pivot, b.ids.iter().position(|id| *id == a.dst)
+        );
+    }
+    eprintln!(
+        "INTERMEDIATE_AUDIT ops={} output_cells={} pair_counts={:?} pair_cells={:?} nonoverlap_cells={} join_elim_cells={}",
+        p.ops.len(), total_cells, count, cells, last_two.1, last_two_join_elim.1
+    );
+}
+
 // Dense indices are local to a plan; original variable IDs and ordering remain
 // unchanged. A mask represents the same undirected graph as the ordered sets.
 fn mask_indices(mut m: u64) -> impl Iterator<Item = usize> {
@@ -1406,6 +1450,9 @@ fn execute_impl_diagnostic<const BINARY: bool>(
     d: Control<'_>,
     diagnostics: &mut SolveDiagnostics,
 ) -> Result<Cell<C>, String> {
+    if std::env::var_os("RAWMOCS_AUDIT_ADJACENT_MATERIALIZATION").is_some() {
+        audit_adjacent_materialization(p);
+    }
     let mut tables: BTreeMap<usize, Factor<C>> = fs
         .into_iter()
         .enumerate()

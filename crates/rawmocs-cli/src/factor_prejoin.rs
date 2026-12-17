@@ -1479,6 +1479,13 @@ fn execute_impl_diagnostic<const BINARY: bool>(
     let mut binary_ops = 0usize;
     let mut binary_visits = 0usize;
     let mut binary_join_visits = 0usize;
+    // Workload opportunity only: an ordered prefix common to both pivot arms.
+    // Count shape slots, not support, actual multiplications or latency.
+    let audit_pivot_prefix = std::env::var_os("RAWMOCS_AUDIT_PIVOT_PREFIX").is_some();
+    let mut audit_elim_terms = 0usize;
+    let mut audit_shared_terms = 0usize;
+    let mut audit_shared_slots = 0usize;
+
     let (mut left, mut right) = (C::one(bits), C::one(bits));
     for op in &p.ops {
         deadline(d)?;
@@ -1546,6 +1553,14 @@ fn execute_impl_diagnostic<const BINARY: bool>(
         let buffer_donor = donor.filter(|&i| {
             pivots[i] == 0 && bucket[i].values.len() == size && bucket[i].values.capacity() == size
         });
+        if audit_pivot_prefix && op.pivot.is_some() {
+            let prefix = pivots.iter().take_while(|&&mask| mask == 0).count();
+            audit_elim_terms += 2 * size * bucket.len().saturating_sub(1);
+            if prefix >= 2 {
+                audit_shared_terms += size * (prefix - 1);
+                audit_shared_slots += size;
+            }
+        }
         let direct = BINARY && bucket.len() == 2;
         if direct {
             binary_ops += 1;
@@ -1667,6 +1682,9 @@ fn execute_impl_diagnostic<const BINARY: bool>(
                 values,
             },
         );
+    }
+    if audit_pivot_prefix {
+        eprintln!("PIVOT_PREFIX_AUDIT elim_shape_terms={audit_elim_terms} max_reused_terms={audit_shared_terms} eligible_slots={audit_shared_slots}");
     }
     if cost != p.cost {
         return Err("plan replay drift".into());

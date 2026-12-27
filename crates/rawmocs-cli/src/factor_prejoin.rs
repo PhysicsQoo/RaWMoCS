@@ -1576,6 +1576,9 @@ fn stream_adjacent_ee<const BINARY: bool>(
     d: Control<'_>,
     recycle: &mut Vec<C>,
     recycle_cap: usize,
+    scratch: &mut Scratch,
+    l: &mut C,
+    r: &mut C,
 ) -> Result<(Factor<C>, usize, usize), String> {
     let (x, y) = (a.pivot.unwrap(), b.pivot.unwrap());
     let mut producer = a
@@ -1608,8 +1611,9 @@ fn stream_adjacent_ee<const BINARY: bool>(
             .sum::<usize>()
     };
     let (ca, cb) = (consumed(&producer), consumed(&consumer));
-    let mut scratch = Scratch::new(bits);
-    let (mut l, mut r, mut u, mut v) = (C::one(bits), C::one(bits), C::one(bits), C::one(bits));
+    // Borrow the executor's existing scratch and producer branch outputs.
+    // Only two additional complex values are needed for the consumer.
+    let (mut u, mut v) = (C::one(bits), C::one(bits));
     let size = 1usize << b.out.len();
     let mut values = Vec::with_capacity(size);
     for m in 0..size {
@@ -1619,10 +1623,10 @@ fn stream_adjacent_ee<const BINARY: bool>(
             deadline(d)?;
         }
         let mut branch = |positive, out: &mut C| {
-            let i = ee_branch::<BINARY>(&producer, false, positive, None, &mut l, &mut scratch);
-            let j = ee_branch::<BINARY>(&producer, true, positive, None, &mut r, &mut scratch);
-            let cell = ee_sum(i, j, &mut l, &r);
-            ee_branch::<BINARY>(&consumer, false, positive, cell, out, &mut scratch)
+            let i = ee_branch::<BINARY>(&producer, false, positive, None, l, scratch);
+            let j = ee_branch::<BINARY>(&producer, true, positive, None, r, scratch);
+            let cell = ee_sum(i, j, l, r);
+            ee_branch::<BINARY>(&consumer, false, positive, cell, out, scratch)
         };
         let lo = branch(false, &mut u);
         let hi = branch(true, &mut v);
@@ -1739,6 +1743,9 @@ fn execute_impl_fusion<const BINARY: bool>(
                         d,
                         &mut recycle,
                         recycle_cap,
+                        &mut scratch,
+                        &mut left,
+                        &mut right,
                     )?;
                     debug_assert_eq!(ca, consumed_a);
                     if BINARY {

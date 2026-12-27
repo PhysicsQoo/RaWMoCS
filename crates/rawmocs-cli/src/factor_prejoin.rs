@@ -234,6 +234,7 @@ fn rscalar(s: Cell<R>, f: Cell<R>) -> Result<Cell<R>, String> {
         _ => Ok(None),
     }
 }
+#[cfg(test)]
 fn mask(scope: &[usize], out: &[usize], m: usize, pivot: usize, positive: bool) -> usize {
     scope.iter().enumerate().fold(0, |a, (j, u)| {
         let set = if *u == pivot {
@@ -243,6 +244,36 @@ fn mask(scope: &[usize], out: &[usize], m: usize, pivot: usize, positive: bool) 
         };
         a | (usize::from(set) << j)
     })
+}
+fn compile_local_mask(scope: &[usize], out: &[usize], pivot: usize) -> (usize, usize) {
+    let mut source = 0usize;
+    let mut pivot_bit = 0usize;
+    for (j, u) in scope.iter().enumerate() {
+        if *u == pivot {
+            pivot_bit = 1 << j;
+        } else {
+            source |= 1 << out.binary_search(u).expect("scope subset");
+        }
+    }
+    (source, pivot_bit)
+}
+fn local_mask_index((mut source, pivot_bit): (usize, usize), m: usize, positive: bool) -> usize {
+    let mut compressed = 0usize;
+    let mut dst = 1usize;
+    while source != 0 {
+        let bit = source & source.wrapping_neg();
+        if m & bit != 0 {
+            compressed |= dst;
+        }
+        source &= source - 1;
+        dst <<= 1;
+    }
+    if pivot_bit == 0 {
+        compressed
+    } else {
+        let lo = pivot_bit - 1;
+        (compressed & lo) | ((compressed & !lo) << 1) | if positive { pivot_bit } else { 0 }
+    }
 }
 type Local = (Vec<Factor<R>>, Scope, Cell<R>, Cost);
 // Exact multiplicity of each live primal edge; a shared edge disappears
@@ -276,13 +307,16 @@ fn local_contract<'a>(
     v: usize,
     size: usize,
 ) -> Result<Factor<R>, String> {
+    let projections: Vec<_> = bucket
+        .map(|f| (f, compile_local_mask(&f.scope, out, v)))
+        .collect();
     let mut vals = Vec::with_capacity(size);
     for m in 0..size {
         let mut pair = [None, None];
         for (j, positive) in [false, true].into_iter().enumerate() {
             let mut x = Some(one());
-            for f in bucket.clone() {
-                let b = &f.values[mask(&f.scope, out, m, v, positive)];
+            for &(f, projection) in &projections {
+                let b = &f.values[local_mask_index(projection, m, positive)];
                 x = match (x, b) {
                     (Some(a), Some(b)) => Some(rmul(&a, b)?),
                     _ => None,
@@ -2900,6 +2934,24 @@ mod tests {
         assert_eq!(a, b);
         assert!(a.1.is_empty());
         assert_eq!(a.3.width, 5);
+    }
+    #[test]
+    fn local_mask_projection_matches_reference() {
+        let out = [2, 8, 14, 22];
+        for pivot in [1, 7, 15, 23] {
+            for bits in 0..16usize {
+                let mut scope: Vec<_> = out.iter().enumerate()
+                    .filter_map(|(j, &u)| (bits & (1 << j) != 0).then_some(u)).collect();
+                scope.push(pivot);
+                scope.sort_unstable();
+                let plan = compile_local_mask(&scope, &out, pivot);
+                for m in 0..16 {
+                    for positive in [false, true] {
+                        assert_eq!(local_mask_index(plan, m, positive), mask(&scope, &out, m, pivot, positive));
+                    }
+                }
+            }
+        }
     }
     #[test]
     fn exact_local_support_and_free_axes() {

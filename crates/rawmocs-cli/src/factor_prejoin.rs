@@ -1669,6 +1669,48 @@ fn execute_impl_diagnostic<const BINARY: bool>(
     execute_impl_fusion::<BINARY>(fs, scalar, p, bits, d, diagnostics, fusion)
 }
 
+// Scope-only optimistic leaf peak. This does not promise allocator/RSS
+// savings, and capacity checks still run on each real donor in the executor.
+// Separate leaves are minimized independently; the maximum per-leaf ideal
+// peak is globally achievable in the logical model, but the union need not
+// be globally inclusion-minimal when a smaller leaf is not limiting.
+fn compact_leaf_ideal_peak(
+    fs: &[Factor<R>], plan: &Plan, d: Control<'_>,
+) -> Result<usize, String> {
+    let mut tables: BTreeMap<usize, (&[usize], usize)> = fs.iter().enumerate()
+        .map(|(i, f)| (i, (f.scope.as_slice(), f.values.len()))).collect();
+    let mut live = tables.values().map(|x| x.1).sum::<usize>();
+    let mut base = live + plan.extra;
+    let mut ideal = base;
+    for op in &plan.ops {
+        deadline(d)?;
+        let mut consumed = 0usize;
+        let size = 1usize << op.out.len();
+        let mut eligible = false;
+        for id in &op.ids {
+            let (scope, len) = tables.remove(id).ok_or("compact peak owner")?;
+            consumed += len;
+            if op.ids.len() == 2 && size >= 65_536 {
+                if let Some(pivot) = op.pivot {
+                    eligible |= len == 2 * size && scope.len() == op.out.len() + 1
+                        && scope.contains(&pivot)
+                        && scope.iter().copied().filter(|v| *v != pivot)
+                             .eq(op.out.iter().copied());
+                }
+            }
+        }
+        let normal = live + size + plan.extra;
+        base = base.max(normal);
+        ideal = ideal.max(if eligible { live + plan.extra } else { normal });
+        live = live + size - consumed;
+        tables.insert(op.dst, (op.out.as_slice(), size));
+    }
+    if base != plan.cost.peak {
+        return Err("compact peak plan drift".into());
+    }
+    Ok(ideal)
+}
+
 fn execute_impl_fusion<const BINARY: bool>(
     fs: Vec<Factor<R>>,
     scalar: Cell<R>,
@@ -1680,10 +1722,21 @@ fn execute_impl_fusion<const BINARY: bool>(
 ) -> Result<Cell<C>, String> {
     // Independent research arm: never combine with streaming fusion or
     // M1/M2, and preserve the original logical cap/ordering contracts.
+    let compact_mode = std::env::var("RAWMOCS_RESEARCH_PIVOT_COMPACT");
     let compact_enabled = fusion_min_cells.is_none()
         && !cfg!(feature = "m1-last-use-reuse")
         && !cfg!(feature = "m2-buffer-reuse")
-        && std::env::var("RAWMOCS_RESEARCH_PIVOT_COMPACT").as_deref() == Ok("1");
+        && matches!(compact_mode.as_deref(), Ok("1") | Ok("peak"));
+    let compact_ideal_peak = if BINARY && compact_enabled
+        && compact_mode.as_deref() == Ok("peak")
+    {
+        let started = Instant::now();
+        let ideal = compact_leaf_ideal_peak(&fs, p, d)?;
+        eprintln!("RESEARCH_COMPACT_PEAK base={} ideal={} screen_ns={}",p.cost.peak,ideal,started.elapsed().as_nanos());
+        Some(ideal)
+    } else {
+        None
+    };
     if std::env::var_os("RAWMOCS_AUDIT_ADJACENT_MATERIALIZATION").is_some() {
         audit_adjacent_materialization(p);
     }
@@ -1822,6 +1875,7 @@ fn execute_impl_fusion<const BINARY: bool>(
         // Sorted full donor, arbitrary eliminated bit, exact capacity.
         // In ascending m, both original reads for n>m have indices >m.
         let compact_donor = if compact_enabled && direct
+            && compact_ideal_peak.is_none_or(|ideal| live + size + p.extra > ideal)
             && size >= 65_536 && op.pivot.is_some()
         {
             bucket.iter().enumerate().position(|(i, f)| {

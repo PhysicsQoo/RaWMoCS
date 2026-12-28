@@ -1678,6 +1678,12 @@ fn execute_impl_fusion<const BINARY: bool>(
     diagnostics: &mut SolveDiagnostics,
     fusion_min_cells: Option<usize>,
 ) -> Result<Cell<C>, String> {
+    // Independent research arm: never combine with streaming fusion or
+    // M1/M2, and preserve the original logical cap/ordering contracts.
+    let compact_enabled = fusion_min_cells.is_none()
+        && !cfg!(feature = "m1-last-use-reuse")
+        && !cfg!(feature = "m2-buffer-reuse")
+        && std::env::var("RAWMOCS_RESEARCH_PIVOT_COMPACT").as_deref() == Ok("1");
     if std::env::var_os("RAWMOCS_AUDIT_ADJACENT_MATERIALIZATION").is_some() {
         audit_adjacent_materialization(p);
     }
@@ -1767,7 +1773,7 @@ fn execute_impl_fusion<const BINARY: bool>(
             .collect::<Result<_, _>>()?;
         charge_execution(&mut cost, op, size, live, p.extra)?;
         let mut indices = vec![0; bucket.len()];
-        let mut pivots = vec![0; bucket.len()];
+        let mut pivots = vec![0usize; bucket.len()];
         let mut flips = Vec::new();
         for (i, f) in bucket.iter().enumerate() {
             let mut b = vec![0usize; op.out.len()];
@@ -1813,6 +1819,22 @@ fn execute_impl_fusion<const BINARY: bool>(
             pivots[i] == 0 && bucket[i].values.len() == size && bucket[i].values.capacity() == size
         });
         let direct = BINARY && bucket.len() == 2;
+        // Sorted full donor, arbitrary eliminated bit, exact capacity.
+        // In ascending m, both original reads for n>m have indices >m.
+        let compact_donor = if compact_enabled && direct
+            && size >= 65_536 && op.pivot.is_some()
+        {
+            bucket.iter().enumerate().position(|(i, f)| {
+                pivots[i].is_power_of_two() && pivots[i] <= size
+                    && f.scope.len() == op.out.len() + 1
+                    && f.scope.iter().copied().filter(|v| Some(*v) != op.pivot)
+                        .eq(op.out.iter().copied())
+                    && f.values.len() == 2 * size
+                    && f.values.capacity() == 2 * size
+            })
+        } else {
+            None
+        };
         if direct {
             binary_ops += 1;
             binary_visits += size * if op.pivot.is_some() { 2 } else { 1 };
@@ -1821,7 +1843,7 @@ fn execute_impl_fusion<const BINARY: bool>(
             }
         }
         #[cfg(not(feature = "m2-buffer-reuse"))]
-        let mut values = Vec::with_capacity(size);
+        let mut values = if compact_donor.is_some() { Vec::new() } else { Vec::with_capacity(size) };
         #[cfg(feature = "m2-buffer-reuse")]
         let mut values = if buffer_donor.is_some() {
             Vec::new()
@@ -1831,6 +1853,15 @@ fn execute_impl_fusion<const BINARY: bool>(
         for m in 0..size {
             if m % 4096 == 0 {
                 deadline(d)?;
+            }
+            // Validate before either input read, including absent output.
+            if let Some(i) = compact_donor {
+                let pivot = pivots[i];
+                let low_mask = pivot - 1;
+                let mapped = (m & low_mask) | ((m & !low_mask) << 1);
+                if indices[i] != mapped || mapped < m || (mapped | pivot) >= 2 * size {
+                    return Err("pivot compact index invariant".into());
+                }
             }
             let mut branch = |positive: bool, x: &mut C| {
                 if direct {
@@ -1862,6 +1893,14 @@ fn execute_impl_fusion<const BINARY: bool>(
                 _ => None,
             };
             let cell = result.map(|x| {
+                if let Some(i) = compact_donor {
+                    // Both reads finished; the lower source is dead.
+                    if let Some(mut owned) = bucket[i].values[indices[i]].take() {
+                        owned.re.assign(&x.re);
+                        owned.im.assign(&x.im);
+                        return owned;
+                    }
+                }
                 #[cfg(feature = "m1-last-use-reuse")]
                 if recycle.is_empty() {
                     if let Some(i) = donor {
@@ -1895,7 +1934,11 @@ fn execute_impl_fusion<const BINARY: bool>(
                 values.push(cell);
             }
             #[cfg(not(feature = "m2-buffer-reuse"))]
-            values.push(cell);
+            if let Some(i) = compact_donor {
+                bucket[i].values[m] = cell;
+            } else {
+                values.push(cell);
+            }
             if m + 1 < size {
                 let bit = (m + 1).trailing_zeros() as usize;
                 for (i, x) in indices.iter_mut().enumerate() {
@@ -1904,6 +1947,12 @@ fn execute_impl_fusion<const BINARY: bool>(
             }
         }
         live = live + size - bucket.iter().map(|f| f.values.len()).sum::<usize>();
+        if let Some(i) = compact_donor {
+            values = std::mem::take(&mut bucket[i].values);
+            values.truncate(size);
+            values.shrink_to_fit();
+            eprintln!("RESEARCH_PIVOT_COMPACT cells={size} capacity={} donor={i} pivot_bit={}",values.capacity(),pivots[i].trailing_zeros());
+        }
         #[cfg(feature = "m2-buffer-reuse")]
         if let Some(i) = buffer_donor {
             values = std::mem::take(&mut bucket[i].values);

@@ -297,7 +297,13 @@ fn parse_large_control<R: BufRead>(
         }
         let mut line = String::new();
         let cap = (LARGE_SOURCE_BYTES - consumed + 1).min(LARGE_LINE_BYTES + 1);
-        let read = match reader.by_ref().take(cap).read_line(&mut line) {
+        let read = reader.by_ref().take(cap).read_line(&mut line);
+        // A blocking read cannot be interrupted here, but do not interpret
+        // its record or error after cancellation or deadline expiration.
+        if let Err(reason) = control.check("source deadline") {
+            return Some(Err(reason));
+        }
+        let read = match read {
             Ok(n) => n as u64,
             Err(e) => return Some(Err(format!("source read: {e}"))),
         };
@@ -1326,6 +1332,80 @@ mod tests {
                 .as_deref(),
             Some("solver cancelled")
         );
+    }
+
+    #[test]
+    fn streamed_read_rechecks_cancel_before_interpreting_record() {
+        // Deliver cancellation inside the actual bounded reader call, after
+        // its pre-read checkpoint. No wall-clock sleep or oversized input.
+        struct CancelDuringRead<'a> {
+            inner: std::io::Cursor<&'a [u8]>,
+            token: &'a CancellationToken,
+        }
+        impl std::io::Read for CancelDuringRead<'_> {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                let read = self.inner.read(buf);
+                self.token.cancel();
+                read
+            }
+        }
+        impl std::io::BufRead for CancelDuringRead<'_> {
+            fn fill_buf(&mut self) -> std::io::Result<&[u8]> {
+                let data = self.inner.fill_buf()?;
+                self.token.cancel();
+                Ok(data)
+            }
+            fn consume(&mut self, amount: usize) {
+                self.inner.consume(amount);
+            }
+        }
+        for raw in ["bad header\n", ""] {
+            let token = CancellationToken::new();
+            let control = Control {
+                deadline: Instant::now() + Duration::from_secs(10),
+                token: Some(&token),
+            };
+            let result = parse_large_control(
+                CancelDuringRead {
+                    inner: std::io::Cursor::new(raw.as_bytes()),
+                    token: &token,
+                },
+                100,
+                control,
+            );
+            assert!(token.is_cancelled(), "reader did not reach cancellation");
+            assert_eq!(
+                result.err().as_deref(),
+                Some("solver cancelled"),
+                "input: {raw:?}"
+            );
+        }
+        let healthy = CancellationToken::new();
+        let control = Control {
+            deadline: Instant::now() + Duration::from_secs(10),
+            token: Some(&healthy),
+        };
+        assert_eq!(
+            parse_large_control(std::io::Cursor::new("bad header\n"), 100, control)
+                .err()
+                .as_deref(),
+            Some("bad p cnf header")
+        );
+        assert_eq!(
+            parse_large_control(std::io::Cursor::new(""), 100, control)
+                .err()
+                .as_deref(),
+            Some("missing header")
+        );
+        let p = parse_large_control(
+            std::io::Cursor::new("p cnf 1 1\nc t wmc\n1 0\n"),
+            100,
+            control,
+        )
+        .unwrap();
+        assert_eq!(p.n, 1);
+        assert_eq!(p.clauses, vec![vec![1]]);
+        assert!(!healthy.is_cancelled());
     }
 
     #[test]

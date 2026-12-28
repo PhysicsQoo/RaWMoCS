@@ -1222,7 +1222,15 @@ fn solve_source_inner(
         .count
         .im
         .to_string_radix(10, Some(digits as usize + 4));
-    check_cancel(token)?;
+    #[cfg(test)]
+    if let Some(token) = token {
+        token.pause_at_checkpoint("result formatted");
+    }
+    if mode == "reference" {
+        check_cancel(token)?;
+    } else {
+        deadline.check("solver deadline")?;
+    }
     Ok(SolveReport {
         sat: answer.sat,
         real,
@@ -1387,6 +1395,45 @@ mod tests {
                 latency.as_nanos()
             );
         }
+    }
+
+    #[test]
+    fn nonreference_completion_rechecks_deadline_after_formatting() {
+        let raw = "p cnf 1 1\nc t wmc\n1 0\n";
+        let token = CancellationToken::new();
+        let (reached_tx, reached_rx) = std::sync::mpsc::channel();
+        let (resume_tx, resume_rx) = std::sync::mpsc::sync_channel(0);
+        *token.checkpoint_probe.lock().unwrap() = Some(CheckpointProbe {
+            reason: "result formatted",
+            reached: reached_tx,
+            resume: resume_rx,
+        });
+        let options = SolveOptions {
+            mode: SolverMode::General,
+            large_general: true,
+            timeout_ms: Some(1000),
+            ..SolveOptions::default()
+        };
+        let result = std::thread::scope(|scope| {
+            let worker = scope.spawn(|| solve_text_cancellable(raw, options, &token));
+            reached_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+            // This checkpoint is after the existing pre-format deadline check.
+            // A pause exceeding the entire earlier budget guarantees expiration.
+            std::thread::sleep(Duration::from_millis(1100));
+            resume_tx.send(()).unwrap();
+            worker.join().unwrap()
+        });
+        assert_eq!(result.unwrap_err().kind, FailureKind::Timeout);
+        let valid = solve_text(
+            raw,
+            SolveOptions {
+                timeout_ms: Some(1000),
+                ..options
+            },
+        )
+        .unwrap();
+        assert!(valid.sat);
+        assert!(token.checkpoint_probe.lock().unwrap().is_none());
     }
 
     #[test]

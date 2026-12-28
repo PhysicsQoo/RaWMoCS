@@ -79,10 +79,7 @@ fn run() -> Result<(), String> {
         answer.solve_ns
     );
     if binary_count {
-        for (component, value) in [
-            ("real", answer.real_mpfr()),
-            ("imag", answer.imag_mpfr()),
-        ] {
+        for (component, value) in [("real", answer.real_mpfr()), ("imag", answer.imag_mpfr())] {
             let binary = value.binary();
             eprintln!(
                 "RAWMOCS_BINARY component={component} significand={} exponent2={} bits={} negative_zero={}",

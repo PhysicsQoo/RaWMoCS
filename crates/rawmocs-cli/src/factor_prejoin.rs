@@ -476,6 +476,104 @@ fn isolated_and_factors(
     })
 }
 
+
+// Research-only parity component quotient over the original exact decimals.
+// Return None to keep the original local path; no partial mutation on failure.
+#[cfg(feature = "weighted-parity-research")]
+fn weighted_parity(
+    clauses: &[crate::Clause],
+    weights: &[[R; 2]],
+    initial: usize,
+    d: Control<'_>,
+) -> Result<Option<(Vec<crate::Clause>, Vec<[R; 2]>, usize, usize)>, String> {
+    let n = weights.len();
+    let mut seen = BTreeSet::<(i32, i32)>::new();
+    let mut adj = vec![Vec::<(usize, bool)>::new(); n + 1];
+    let mut edges = 0usize;
+    for c in clauses {
+        deadline(d)?;
+        if c.len() != 2 || c[0].unsigned_abs() == c[1].unsigned_abs() { continue; }
+        let (a,b) = if c[0].unsigned_abs() < c[1].unsigned_abs() {(c[0],c[1])} else {(c[1],c[0])};
+        if !seen.insert((a,b)) { continue; }
+        if seen.contains(&(-a,-b)) {
+            let (u,v)=(a.unsigned_abs() as usize,b.unsigned_abs() as usize);
+            let parity=(a>0)==(b>0);
+            adj[u].push((v,parity)); adj[v].push((u,parity)); edges+=1;
+        }
+    }
+    if edges==0 {return Ok(None)}
+    let mut map=vec![(0usize,false);n+1];
+    let mut roots=0usize;
+    for v in 1..=n {
+        deadline(d)?;
+        if map[v].0!=0 {continue}
+        roots+=1; map[v]=(roots,false); let mut stack=vec![v];
+        while let Some(x)=stack.pop() {
+            deadline(d)?;
+            for &(y,b) in &adj[x] {
+                let t=(roots,map[x].1^b);
+                if map[y].0==0 { map[y]=t; stack.push(y); }
+                else if map[y]!=t {return Ok(None)} // preserve original contradiction/cap order
+            }
+        }
+    }
+    if roots==n {return Ok(None)}
+    let mut mapped=Vec::with_capacity(clauses.len());
+    let mut slots=2*roots;
+    for c in clauses {
+        deadline(d)?;
+        let mut out=Vec::with_capacity(c.len());
+        for &l in c {
+            let (v,b)=map[l.unsigned_abs() as usize];
+            out.push(if (l>0)^b {v as i32} else {-(v as i32)});
+        }
+        out.sort_unstable(); out.dedup();
+        if out.iter().any(|l|out.binary_search(&(-*l)).is_ok()) {continue}
+        slots=slots.checked_add(1usize<<out.len()).ok_or("initial cells cap")?;
+        mapped.push(out);
+    }
+    // Fixed cost screen, validated only for exact local path. Preserve all
+    // original caps before calling this helper; no over-budget multiplication.
+    if slots.saturating_mul(10)>initial.saturating_mul(9) {return Ok(None)}
+    let mut merged:Vec<Option<[R;2]>>=vec![None;roots];
+    let mut products=0usize;
+    for v in 1..=n {
+        deadline(d)?;
+        let (r,b)=map[v];
+        let w=&weights[v-1]; let (a,b) = if b {(&w[1],&w[0])} else {(&w[0],&w[1])};
+        let slot=&mut merged[r-1];
+        *slot=Some(match slot.take() {
+            None => [a.clone(),b.clone()],
+            Some([old_a,old_b]) => {
+                let x=match rmul(&old_a,a) {Ok(x)=>x,Err(_)=>return Ok(None)};
+                let y=match rmul(&old_b,b) {Ok(y)=>y,Err(_)=>return Ok(None)};
+                products+=2; [x,y]
+            }
+        });
+    }
+    Ok(Some((mapped,merged.into_iter().map(Option::unwrap).collect(),edges,products)))
+}
+
+#[cfg(all(test, feature = "weighted-parity-research"))]
+#[test]
+fn weighted_parity_exact_controls() {
+    let d=Control::from(Instant::now()+Duration::from_secs(5));
+    let w=vec![[one(),one()],[(Rational::from(2),Rational::from(1)),(Rational::from(0),Rational::from(0))],[(Rational::from(3),Rational::from(-1)),one()]];
+    // x1=not x2 and x2=x3, duplicated parity evidence; free and zero weights.
+    let c=vec![vec![1,2],vec![-1,-2],vec![-2,3],vec![2,-3]];
+    let (cs,ws,e,p)=weighted_parity(&c,&w,22,d).unwrap().unwrap();
+    assert!(cs.is_empty());assert_eq!(ws.len(),1);assert_eq!((e,p),(2,4));
+    assert_eq!(ws[0][0],(Rational::from(0),Rational::from(0)));
+    assert_eq!(ws[0][1],(Rational::from(7),Rational::from(1)));
+    let conflict=vec![vec![1,2],vec![-1,-2],vec![-1,2],vec![1,-2]];
+    assert!(weighted_parity(&conflict,&w,22,d).unwrap().is_none());
+    let no_pair=vec![vec![1,2]];
+    assert!(weighted_parity(&no_pair,&w,22,d).unwrap().is_none());
+    let free=vec![vec![1,2],vec![-1,-2]];
+    let (_,ws,_,_)=weighted_parity(&free,&w,14,d).unwrap().unwrap();
+    assert_eq!(ws.len(),2);assert_eq!(ws[1],w[2]);
+}
+
 fn local_frontier_diagnostic<const PROFILE: bool, const ADJ: bool>(
     p: &Problem,
     raw: &str,
@@ -531,6 +629,36 @@ fn local_frontier_diagnostic<const PROFILE: bool, const ADJ: bool>(
     if initial > LIVE {
         return Err("initial cells cap".into());
     }
+    // Incompatible feature combinations are refused, not silently combined.
+    #[cfg(feature = "weighted-parity-research")]
+    let parity_candidate = if std::env::var_os("RAWMOCS_WEIGHTED_PARITY_RESEARCH").as_deref()
+        == Some(std::ffi::OsStr::new("1")) {
+        if cfg!(any(feature="isolated-and-research", feature="quotient-axis-research",
+            feature="m1-last-use-reuse", feature="m2-buffer-reuse")) {
+            return Err("weighted parity feature conflict".into());
+        }
+        let begin=Instant::now();
+        let candidate=weighted_parity(&p.clauses,&weights,initial,d)?;
+        if diagnostics.legacy_stderr {
+            if let Some((ref clauses, ref w, edges, products))=candidate {
+                eprintln!("RESEARCH_WEIGHTED_PARITY accepted=1 n={} clauses={} edges={edges} products={products} ns={}",
+                    w.len(),clauses.len(),begin.elapsed().as_nanos());
+            } else {eprintln!("RESEARCH_WEIGHTED_PARITY accepted=0 ns={}",begin.elapsed().as_nanos());}
+        }
+        candidate
+    } else {None};
+    #[cfg(feature = "weighted-parity-research")]
+    let parity_clauses: Vec<crate::Clause>;
+    #[cfg(feature = "weighted-parity-research")]
+    let (n, clauses, weights, scopes, initial) =
+        if let Some((mapped, w, _, _))=parity_candidate {
+            parity_clauses=mapped;
+            let scopes:Vec<Vec<usize>>=parity_clauses.iter().map(|c|c.iter().map(|l|l.unsigned_abs() as usize).collect::<Scope>().into_iter().collect()).collect();
+            let cells=2*w.len()+scopes.iter().map(|s|1usize<<s.len()).sum::<usize>();
+            (w.len(),parity_clauses.as_slice(),w,scopes,cells)
+        } else {(p.n,p.clauses.as_slice(),weights,scopes,initial)};
+    #[cfg(not(feature = "weighted-parity-research"))]
+    let (n,clauses)=(p.n,p.clauses.as_slice());
     let mut fs = Vec::new();
     let mut scalar = Some(one());
     let insert =
@@ -561,7 +689,7 @@ fn local_frontier_diagnostic<const PROFILE: bool, const ADJ: bool>(
     for f in isolated {
         insert(&mut fs, &mut scalar, f)?;
     }
-    let clauses = p.clauses.iter().zip(scopes);
+    let clauses = clauses.iter().zip(scopes);
     #[cfg(feature = "isolated-and-research")]
     let clauses = clauses
         .enumerate()
@@ -595,7 +723,7 @@ fn local_frontier_diagnostic<const PROFILE: bool, const ADJ: bool>(
         )?;
     }
     tick(&mut phase, &mut times[0]);
-    let indexed_nodes = 1..=p.n;
+    let indexed_nodes = 1..=n;
     #[cfg(feature = "isolated-and-research")]
     let indexed_nodes = indexed_nodes.filter(|&u| !gone[u]);
     let mut nodes: Scope = indexed_nodes.collect();
@@ -609,9 +737,9 @@ fn local_frontier_diagnostic<const PROFILE: bool, const ADJ: bool>(
     // Stable factor IDs preserve the old vector's survivor/insertion order.
     let mut tables: BTreeMap<usize, Factor<R>> = fs.into_iter().enumerate().collect();
     let mut next = tables.len();
-    let mut owners = vec![Scope::new(); p.n + 1];
+    let mut owners = vec![Scope::new(); n + 1];
     let mut edges: EdgeCounts = if ADJ {
-        vec![BTreeMap::new(); p.n + 1]
+        vec![BTreeMap::new(); n + 1]
     } else {
         Vec::new()
     };
@@ -654,7 +782,7 @@ fn local_frontier_diagnostic<const PROFILE: bool, const ADJ: bool>(
         .iter()
         .map(|&v| key(v, &owners, &tables, &edges))
         .collect();
-    let mut keys: Vec<_> = (0..=p.n)
+    let mut keys: Vec<_> = (0..=n)
         .map(|v| {
             if v == 0 {
                 None

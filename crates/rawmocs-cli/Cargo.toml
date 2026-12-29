@@ -22,6 +22,7 @@ path = "tests/native_stdio.rs"
 harness = false
 
 [features]
+weighted-parity-research = [] # experimental exact-local parity component quotient
 isolated-and-research = []
 experimental-add-evaluation = []
 quotient-axis-research = [] # opt-in experimental physical factor storage

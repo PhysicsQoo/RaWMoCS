@@ -1315,6 +1315,58 @@ fn execute_impl<const BINARY: bool>(
     execute_impl_diagnostic::<BINARY>(fs, scalar, p, bits, d, &mut SolveDiagnostics::legacy())
 }
 
+// Scope-only optimistic leaf peak. This does not promise allocator/RSS
+// savings, and capacity checks still run on each real donor in the executor.
+// Separate leaves are minimized independently; the maximum per-leaf ideal
+// peak is globally achievable in the logical model, but the union need not
+// be globally inclusion-minimal when a smaller leaf is not limiting.
+fn compact_leaf_ideal_peak(
+    fs: &[Factor<R>],
+    plan: &Plan,
+    min_cells: usize,
+    d: Control<'_>,
+) -> Result<usize, String> {
+    let mut tables: BTreeMap<usize, (&[usize], usize)> = fs
+        .iter()
+        .enumerate()
+        .map(|(i, f)| (i, (f.scope.as_slice(), f.values.len())))
+        .collect();
+    let mut live = tables.values().map(|x| x.1).sum::<usize>();
+    let mut base = live + plan.extra;
+    let mut ideal = base;
+    for op in &plan.ops {
+        deadline(d)?;
+        let mut consumed = 0usize;
+        let size = 1usize << op.out.len();
+        let mut eligible = false;
+        for id in &op.ids {
+            let (scope, len) = tables.remove(id).ok_or("compact peak owner")?;
+            consumed += len;
+            if op.ids.len() == 2 && size >= min_cells {
+                if let Some(pivot) = op.pivot {
+                    eligible |= len == 2 * size
+                        && scope.len() == op.out.len() + 1
+                        && scope.contains(&pivot)
+                        && scope
+                            .iter()
+                            .copied()
+                            .filter(|v| *v != pivot)
+                            .eq(op.out.iter().copied());
+                }
+            }
+        }
+        let normal = live + size + plan.extra;
+        base = base.max(normal);
+        ideal = ideal.max(if eligible { live + plan.extra } else { normal });
+        live = live + size - consumed;
+        tables.insert(op.dst, (op.out.as_slice(), size));
+    }
+    if base != plan.cost.peak {
+        return Err("compact peak plan drift".into());
+    }
+    Ok(ideal)
+}
+
 fn execute_impl_diagnostic<const BINARY: bool>(
     fs: Vec<Factor<R>>,
     scalar: Cell<R>,
@@ -1323,6 +1375,32 @@ fn execute_impl_diagnostic<const BINARY: bool>(
     d: Control<'_>,
     diagnostics: &mut SolveDiagnostics,
 ) -> Result<Cell<C>, String> {
+    let compact_min = (BINARY
+        && !cfg!(feature = "m1-last-use-reuse")
+        && !cfg!(feature = "m2-buffer-reuse")
+        && std::env::var("RAWMOCS_RESEARCH_PIVOT_COMPACT").as_deref() == Ok("peak"))
+    .then_some(65_536);
+    execute_impl_compact::<BINARY>(fs, scalar, p, bits, d, diagnostics, compact_min)
+}
+
+fn execute_impl_compact<const BINARY: bool>(
+    fs: Vec<Factor<R>>,
+    scalar: Cell<R>,
+    p: &Plan,
+    bits: u32,
+    d: Control<'_>,
+    diagnostics: &mut SolveDiagnostics,
+    compact_min: Option<usize>,
+) -> Result<Cell<C>, String> {
+    // Even test callers cannot combine modes with M1/M2 or the reference loop.
+    let compact_min = compact_min.filter(|_| {
+        BINARY && !cfg!(feature = "m1-last-use-reuse") && !cfg!(feature = "m2-buffer-reuse")
+    });
+    let compact_ideal_peak = if let Some(min_cells) = compact_min {
+        Some(compact_leaf_ideal_peak(&fs, p, min_cells, d)?)
+    } else {
+        None
+    };
     let mut tables: BTreeMap<usize, Factor<C>> = fs
         .into_iter()
         .enumerate()
@@ -1371,7 +1449,7 @@ fn execute_impl_diagnostic<const BINARY: bool>(
             return Err("execution cap".into());
         }
         let mut indices = vec![0; bucket.len()];
-        let mut pivots = vec![0; bucket.len()];
+        let mut pivots = vec![0usize; bucket.len()];
         let mut flips = Vec::new();
         for (i, f) in bucket.iter().enumerate() {
             let mut b = vec![0usize; op.out.len()];
@@ -1417,6 +1495,26 @@ fn execute_impl_diagnostic<const BINARY: bool>(
             pivots[i] == 0 && bucket[i].values.len() == size && bucket[i].values.capacity() == size
         });
         let direct = BINARY && bucket.len() == 2;
+        let compact_donor = if direct
+            && op.pivot.is_some()
+            && compact_min.is_some_and(|min_cells| size >= min_cells)
+            && compact_ideal_peak.is_some_and(|ideal| live + size + p.extra > ideal)
+        {
+            bucket.iter().enumerate().position(|(i, f)| {
+                pivots[i].is_power_of_two()
+                    && pivots[i] <= size
+                    && f.scope.len() == op.out.len() + 1
+                    && f.scope
+                        .iter()
+                        .copied()
+                        .filter(|v| Some(*v) != op.pivot)
+                        .eq(op.out.iter().copied())
+                    && f.values.len() == 2 * size
+                    && f.values.capacity() == 2 * size
+            })
+        } else {
+            None
+        };
         if direct {
             binary_ops += 1;
             binary_visits += size * if op.pivot.is_some() { 2 } else { 1 };
@@ -1425,7 +1523,11 @@ fn execute_impl_diagnostic<const BINARY: bool>(
             }
         }
         #[cfg(not(feature = "m2-buffer-reuse"))]
-        let mut values = Vec::with_capacity(size);
+        let mut values = if compact_donor.is_some() {
+            Vec::new()
+        } else {
+            Vec::with_capacity(size)
+        };
         #[cfg(feature = "m2-buffer-reuse")]
         let mut values = if buffer_donor.is_some() {
             Vec::new()
@@ -1435,6 +1537,14 @@ fn execute_impl_diagnostic<const BINARY: bool>(
         for m in 0..size {
             if m % 4096 == 0 {
                 deadline(d)?;
+            }
+            if let Some(i) = compact_donor {
+                let pivot = pivots[i];
+                let low_mask = pivot - 1;
+                let mapped = (m & low_mask) | ((m & !low_mask) << 1);
+                if indices[i] != mapped || mapped < m || (mapped | pivot) >= 2 * size {
+                    return Err("pivot compact index invariant".into());
+                }
             }
             let mut branch = |positive: bool, x: &mut C| {
                 if direct {
@@ -1466,6 +1576,13 @@ fn execute_impl_diagnostic<const BINARY: bool>(
                 _ => None,
             };
             let cell = result.map(|x| {
+                if let Some(i) = compact_donor {
+                    if let Some(mut owned) = bucket[i].values[indices[i]].take() {
+                        owned.re.assign(&x.re);
+                        owned.im.assign(&x.im);
+                        return owned;
+                    }
+                }
                 #[cfg(feature = "m1-last-use-reuse")]
                 if recycle.is_empty() {
                     if let Some(i) = donor {
@@ -1499,7 +1616,11 @@ fn execute_impl_diagnostic<const BINARY: bool>(
                 values.push(cell);
             }
             #[cfg(not(feature = "m2-buffer-reuse"))]
-            values.push(cell);
+            if let Some(i) = compact_donor {
+                bucket[i].values[m] = cell;
+            } else {
+                values.push(cell);
+            }
             if m + 1 < size {
                 let bit = (m + 1).trailing_zeros() as usize;
                 for (i, x) in indices.iter_mut().enumerate() {
@@ -1508,6 +1629,18 @@ fn execute_impl_diagnostic<const BINARY: bool>(
             }
         }
         live = live + size - bucket.iter().map(|f| f.values.len()).sum::<usize>();
+        if let Some(i) = compact_donor {
+            values = std::mem::take(&mut bucket[i].values);
+            values.truncate(size);
+            values.shrink_to_fit();
+            if diagnostics.legacy_stderr {
+                eprintln!(
+                    "RESEARCH_PIVOT_COMPACT cells={size} capacity={} donor={i} pivot_bit={}",
+                    values.capacity(),
+                    pivots[i].trailing_zeros()
+                );
+            }
+        }
         #[cfg(feature = "m2-buffer-reuse")]
         if let Some(i) = buffer_donor {
             values = std::mem::take(&mut bucket[i].values);
@@ -2060,6 +2193,23 @@ mod tests {
                 assert_eq!(on.im, Float::with_val(bits, 0.75));
                 assert_eq!(off.re.is_sign_negative(), on.re.is_sign_negative());
                 assert_eq!(off.im.is_sign_negative(), on.im.is_sign_negative());
+                let ideal = compact_leaf_ideal_peak(&fs, &plan, 1, d).unwrap();
+                assert_eq!(ideal, if join { 12 } else { 8 });
+                let compact = execute_impl_compact::<true>(
+                    fs.clone(),
+                    Some(one()),
+                    &plan,
+                    bits,
+                    d,
+                    &mut SolveDiagnostics::default(),
+                    Some(1),
+                )
+                .unwrap()
+                .unwrap();
+                assert_eq!(off.re, compact.re);
+                assert_eq!(off.im, compact.im);
+                assert_eq!(off.re.is_sign_negative(), compact.re.is_sign_negative());
+                assert_eq!(off.im.is_sign_negative(), compact.im.is_sign_negative());
 
                 // Reuse these same signed factors and their analytic count.
                 // Explicitly partition the support into two/four disjoint

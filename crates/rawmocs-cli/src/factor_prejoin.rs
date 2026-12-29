@@ -938,6 +938,11 @@ fn plan_words<const N: usize>(
     retained: usize,
     d: Control<'_>,
 ) -> Result<Option<Plan>, String> {
+    #[cfg(feature = "row-pair-research")]
+    if std::env::var("RAWMOCS_ROW_PAIR_RESEARCH").as_deref()==Ok("1") {
+        let mut stats=RowScout::default();
+        return plan_words_impl_row::<N,true,true>(fs,nodes,policy,retained,d,&mut stats);
+    }
     plan_words_impl::<N, true>(fs, nodes, policy, retained, d)
 }
 fn plan_words_impl<const N: usize, const MASK_PAIRS: bool>(
@@ -947,6 +952,24 @@ fn plan_words_impl<const N: usize, const MASK_PAIRS: bool>(
     retained: usize,
     d: Control<'_>,
 ) -> Result<Option<Plan>, String> {
+    let mut stats = RowScout::default();
+    plan_words_impl_row::<N, MASK_PAIRS, false>(fs, nodes, policy, retained, d, &mut stats)
+}
+
+#[derive(Default, Debug)]
+struct RowScout {
+    unions: usize,
+    scans: usize,
+    recomputes: usize,
+    peak_rows: usize,
+    max_bucket: usize,
+    row_buckets: usize,
+}
+fn plan_words_impl_row<const N: usize, const MASK_PAIRS: bool, const ROW: bool>(
+    fs: &[Factor<R>], nodes: &Scope, policy: (Option<usize>, bool),
+    retained: usize, d: Control<'_>, stats: &mut RowScout,
+) -> Result<Option<Plan>, String> {
+    assert!(!ROW || MASK_PAIRS);
     let mut scopes: BTreeMap<usize, Scope> = fs
         .iter()
         .enumerate()
@@ -1029,17 +1052,49 @@ fn plan_words_impl<const N: usize, const MASK_PAIRS: bool>(
                 pair_masks.push(m);
             }
         }
+        stats.max_bucket=stats.max_bucket.max(bucket.len());
+        let use_rows=ROW && (16..=512).contains(&bucket.len());
+        // One exact minimum among later live IDs per row. Stable ID order
+        // is exactly the original survivor/append position order.
+        let mut rows: Vec<Option<(usize,usize)>>=Vec::new();
+        if use_rows {
+            stats.row_buckets+=1;
+            stats.peak_rows=stats.peak_rows.max(bucket.len());
+            for i in 0..bucket.len() {
+                deadline(d)?;
+                let mut best=None;
+                for j in i+1..bucket.len() {
+                    stats.unions+=1;
+                    let n=pair_masks[i].union_count(pair_masks[j]);
+                    let key=(n,bucket[j].0);
+                    if n<nb.len() && best.is_none_or(|r|key<r) {best=Some(key);}
+                }
+                rows.push(best);
+            }
+        }
         while bucket.len() > 2 {
             let mut best = None;
-            for i in 0..bucket.len() {
-                for j in i + 1..bucket.len() {
-                    let n = if MASK_PAIRS {
-                        pair_masks[i].union_count(pair_masks[j])
-                    } else {
-                        bucket[i].1.union(&bucket[j].1).count()
-                    };
-                    if n < nb.len() && best.is_none_or(|k| (n, i, j) < k) {
-                        best = Some((n, i, j));
+            stats.scans+=1;
+            if use_rows {
+                // Min over exact row minima; locate its still-live partner.
+                deadline(d)?;
+                let minimum=rows.iter().enumerate().filter_map(|(i,x)|x.map(|(n,id)|(n,i,id))).min();
+                if let Some((n,i,id))=minimum {
+                    let j=bucket.binary_search_by_key(&id,|x|x.0).map_err(|_|"row partner missing")?;
+                    best=Some((n,i,j));
+                }
+            } else {
+                for i in 0..bucket.len() {
+                    for j in i + 1..bucket.len() {
+                        stats.unions+=1;
+                        let n = if MASK_PAIRS {
+                            pair_masks[i].union_count(pair_masks[j])
+                        } else {
+                            bucket[i].1.union(&bucket[j].1).count()
+                        };
+                        if n < nb.len() && best.is_none_or(|k| (n, i, j) < k) {
+                            best = Some((n, i, j));
+                        }
                     }
                 }
             }
@@ -1070,6 +1125,33 @@ fn plan_words_impl<const N: usize, const MASK_PAIRS: bool>(
                 pivot: None,
             });
             bucket.push((next, u));
+            if use_rows {
+                rows.remove(j);
+                rows.remove(i);
+                let last=bucket.len()-1;
+                // A surviving cached min remains min among all survivors.
+                // If its partner disappeared, recompute that row only.
+                // In both cases test the new appended factor exactly once.
+                for k in 0..last {
+                    let mut best=rows[k];
+                    if best.is_some_and(|(_,id)|id==ia || id==ib) {
+                        stats.recomputes+=1;
+                        best=None;
+                        for l in k+1..last {
+                            stats.unions+=1;
+                            let n=pair_masks[k].union_count(pair_masks[l]);
+                            let key=(n,bucket[l].0);
+                            if n<nb.len() && best.is_none_or(|r|key<r) {best=Some(key);}
+                        }
+                    }
+                    stats.unions+=1;
+                    let n=pair_masks[k].union_count(pair_masks[last]);
+                    let key=(n,next);
+                    if n<nb.len() && best.is_none_or(|r|key<r) {best=Some(key);}
+                    rows[k]=best;
+                }
+                rows.push(None);
+            }
             next += 1;
         }
         let size = 1usize << nb.len();
@@ -2880,4 +2962,36 @@ fn m1_peak_reuse_requires_peak_and_structural_pressure() {
     assert!(!m1_peak_allowed(cap + 1, cap - 1, 1, 0)); // not at planned peak
     assert!(m1_peak_allowed(cap, cap - 5, 3, 2)); // exactly at big peak
     assert!(m1_peak_allowed(usize::MAX, usize::MAX - 1, 1, 1)); // bounded computation
+}
+
+#[cfg(test)]
+#[test]
+#[ignore = "requires archived original CNFs; research-only"]
+fn research_row_pair_order_source_bound() {
+    // Test-only separate planner variant. Identical Plan == includes exact op IDs,
+    // scope/output, pivot/order, costs and retained/extra accounting.
+    let input = std::env::var("RAWMOCS_ROW_FIXTURES").unwrap();
+    for path in input.split(':') {
+        let raw = std::fs::read_to_string(path).unwrap();
+        let control = Control::from(Instant::now() + Duration::from_secs(30));
+        let p = parse_emitted(&raw, 100).unwrap();
+        let (fs, nodes, _scalar, local_cost) = local(&p, &raw, control).unwrap();
+        let retained = fs.iter().map(|f| f.values.len()).sum();
+        let mut rows = vec![];
+        for policy in [Some(0), Some(4), None] {
+            for reverse in [true,false] {
+                let start = Instant::now();
+                let mut oldstats = RowScout::default();
+                let old = if nodes.len()<=64 {plan_words_impl_row::<1,true,false>(&fs,&nodes,(policy,reverse),retained,control,&mut oldstats)} else {plan_words_impl_row::<4,true,false>(&fs,&nodes,(policy,reverse),retained,control,&mut oldstats)}.unwrap();
+                let old_ns = start.elapsed().as_nanos();
+                let start = Instant::now();
+                let mut newstats = RowScout::default();
+                let new = if nodes.len()<=64 {plan_words_impl_row::<1,true,true>(&fs,&nodes,(policy,reverse),retained,control,&mut newstats)} else {plan_words_impl_row::<4,true,true>(&fs,&nodes,(policy,reverse),retained,control,&mut newstats)}.unwrap();
+                let new_ns = start.elapsed().as_nanos();
+                assert_eq!(old,new);
+                rows.push((policy,reverse,old.is_some(),oldstats,newstats,old_ns,new_ns));
+            }
+        }
+        eprintln!("ROW_SCOUT path={path} nodes={} factors={} local={:?} rows={:?}",nodes.len(),fs.len(),local_cost,rows);
+    }
 }

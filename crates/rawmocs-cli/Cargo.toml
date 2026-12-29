@@ -22,6 +22,7 @@ path = "tests/native_stdio.rs"
 harness = false
 
 [features]
+row-pair-research = [] # opt-in exact row-minimum pair ranking
 isolated-and-research = []
 experimental-add-evaluation = []
 quotient-axis-research = [] # opt-in experimental physical factor storage

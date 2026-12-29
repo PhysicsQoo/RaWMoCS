@@ -1383,6 +1383,33 @@ fn execute_impl_diagnostic<const BINARY: bool>(
     execute_impl_compact::<BINARY>(fs, scalar, p, bits, d, diagnostics, compact_min)
 }
 
+// Research-only total pivot-functional support; each complementary local
+// pair must be exactly one Some. Numeric zero is a supported value.
+fn total_pivot_functional<T>(values: &[Cell<T>], pivot: usize, mut check: impl FnMut() -> Result<(), String>) -> Result<bool, String> {
+    if !pivot.is_power_of_two() || pivot >= values.len() || !values.len().is_power_of_two() {
+        return Ok(false);
+    }
+    let low = pivot - 1;
+    for m in 0..values.len()/2 {
+        if m % 4096 == 0 { check()?; }
+        let i = (m & low) | ((m & !low) << 1);
+        if values[i].is_some() == values[i | pivot].is_some() {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+#[cfg(test)]
+#[test]
+fn total_pivot_functional_support_control() {
+    assert!(total_pivot_functional(&[Some(0), None, None, Some(1)], 1, || Ok(())).unwrap());
+    assert!(total_pivot_functional(&[Some(0), None, None, Some(1)], 2, || Ok(())).unwrap());
+    assert!(!total_pivot_functional(&[Some(0), Some(1)], 1, || Ok(())).unwrap());
+    assert!(!total_pivot_functional::<i32>(&[None, None], 1, || Ok(())).unwrap());
+    assert!(!total_pivot_functional(&[Some(0), None], 0, || Ok(())).unwrap());
+    assert!(total_pivot_functional(&[Some(0), None], 1, || Err("deadline".into())).is_err());
+}
+
 fn execute_impl_compact<const BINARY: bool>(
     fs: Vec<Factor<R>>,
     scalar: Cell<R>,
@@ -1424,6 +1451,11 @@ fn execute_impl_compact<const BINARY: bool>(
     // The original replay cost remains unchanged; the pool is extra storage.
     let recycle_cap = 32_768.min(LIVE.saturating_sub(p.cost.peak));
     let mut recycle = Vec::new();
+    let functional_enabled = BINARY && compact_min.is_none()
+        && !cfg!(feature = "m1-last-use-reuse") && !cfg!(feature = "m2-buffer-reuse")
+        && std::env::var("RAWMOCS_RESEARCH_FUNCTIONAL_PIVOT").as_deref() == Ok("1");
+    let functional_diag = functional_enabled
+        && std::env::var("RAWMOCS_RESEARCH_FUNCTIONAL_DIAG").as_deref() == Ok("1");
     let mut binary_ops = 0usize;
     let mut binary_visits = 0usize;
     let mut binary_join_visits = 0usize;
@@ -1495,6 +1527,20 @@ fn execute_impl_compact<const BINARY: bool>(
             pivots[i] == 0 && bucket[i].values.len() == size && bucket[i].values.capacity() == size
         });
         let direct = BINARY && bucket.len() == 2;
+        let mut functional_donor = None;
+        if functional_enabled && direct && op.pivot.is_some() && size >= 4096 {
+            for (i, f) in bucket.iter().enumerate() {
+                if pivots[i] != 0 && f.values.len().saturating_mul(4) <= 2 * size
+                    && total_pivot_functional(&f.values, pivots[i], || deadline(d))?
+                {
+                    functional_donor = Some(i);
+                    if functional_diag {
+                        eprintln!("RESEARCH_FUNCTIONAL_PIVOT dst={} size={} donor={} slots={}", op.dst, size, i, f.values.len());
+                    }
+                    break;
+                }
+            }
+        }
         let compact_donor = if direct
             && op.pivot.is_some()
             && compact_min.is_some_and(|min_cells| size >= min_cells)
@@ -1563,8 +1609,15 @@ fn execute_impl_compact<const BINARY: bool>(
                 }
                 true
             };
-            let a = branch(false, &mut left);
-            let b = op.pivot.is_some() && branch(true, &mut right);
+            let (a, b) = if let Some(i) = functional_donor {
+                if bucket[i].values[indices[i]].is_some() {
+                    (branch(false, &mut left), false)
+                } else {
+                    (false, branch(true, &mut right))
+                }
+            } else {
+                (branch(false, &mut left), op.pivot.is_some() && branch(true, &mut right))
+            };
             let result = match (a, b) {
                 (true, true) => {
                     left.re += &right.re;

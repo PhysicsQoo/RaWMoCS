@@ -62,6 +62,32 @@ count and empty stdout. Stderr reports INVALID_INPUT (2), UNSUPPORTED_INPUT
 (3), TIMEOUT (4), RESOURCE_LIMIT (5), explicit ROUTE_REJECTED (6), or
 INTERNAL_ERROR (7). The supervisor must classify external timeout,
 cancellation and OOM/kill from process evidence; partial stdout is invalid.
+
+For consumers that need the exact **stored rounded MPFR** representation,
+opt in to `--binary-count` before the input path:
+
+```sh
+rawmocs --digits 60 --binary-count input.cnf
+```
+
+The existing two stdout lines and completion record remain unchanged. After
+a complete solve, stderr additionally contains exactly one record for each
+of `real` and `imag`, with the following fields:
+
+```text
+RAWMOCS_BINARY component=<real|imag> significand=<signed decimal integer> exponent2=<signed integer> bits=<working precision> negative_zero=<true|false>
+```
+
+Each represented value is `significand * 2^exponent2`, with zero using
+significand and exponent2 both zero; `negative_zero` preserves the stored zero
+sign separately. This representation avoids a decimal reparse and does not
+certify the mathematical WMC or an interval/error bound. Require exit 0, the
+complete legacy result and both unique, well-formed records at the requested
+working precision before accepting binary-count output. Missing or truncated
+stderr records are not a completed binary exchange. Without `--binary-count`,
+ordinary solve output has its existing format; no binary records are emitted
+on solver failure.
+
 Auto routing uses one solver deadline (45 seconds by default). Set
 `--timeout-ms N` (0 to 86400000; zero expires immediately) after `--digits`.
 Planning uses at most two thirds of the remaining time and 30 seconds.

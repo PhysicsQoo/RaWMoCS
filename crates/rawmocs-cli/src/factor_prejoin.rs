@@ -1410,6 +1410,35 @@ fn total_pivot_functional_support_control() {
     assert!(total_pivot_functional(&[Some(0), None], 1, || Err("deadline".into())).is_err());
 }
 
+// Diagnostic equality: preserve Option presence, finite value,
+// MPFR precision and sign (including signed zero). No arithmetic rewrites.
+fn census_same_float(a: &Float, b: &Float) -> bool {
+    a.is_finite() && b.is_finite() && a.prec() == b.prec()
+        && a.is_sign_negative() == b.is_sign_negative() && a == b
+}
+fn census_same_cell(a: &Cell<C>, b: &Cell<C>) -> bool {
+    match (a,b) {
+        (None,None) => true,
+        (Some(a),Some(b)) => census_same_float(&a.re,&b.re) && census_same_float(&a.im,&b.im),
+        _ => false,
+    }
+}
+#[cfg(test)]
+#[test]
+fn research_equal_axis_representation_controls() {
+    let z = Some(C::zero(100));
+    let mut neg = C::zero(100);
+    neg.re = Float::with_val(100, -0.0);
+    assert!(census_same_cell(&z,&Some(C::zero(100))));
+    assert!(census_same_cell(&None,&None));
+    assert!(!census_same_cell(&None,&z));
+    assert!(!census_same_cell(&z,&Some(neg)));
+    assert!(!census_same_cell(&z,&Some(C::zero(101))));
+    assert!(!census_same_cell(&z,&Some(C::one(100))));
+    let mut bad = C::zero(100);
+    bad.im = Float::with_val(100, f64::NAN);
+    assert!(!census_same_cell(&Some(bad.clone()),&Some(bad)));
+}
 fn execute_impl_compact<const BINARY: bool>(
     fs: Vec<Factor<R>>,
     scalar: Cell<R>,
@@ -1456,6 +1485,22 @@ fn execute_impl_compact<const BINARY: bool>(
         && std::env::var("RAWMOCS_RESEARCH_FUNCTIONAL_PIVOT").as_deref() == Ok("1");
     let functional_diag = functional_enabled
         && std::env::var("RAWMOCS_RESEARCH_FUNCTIONAL_DIAG").as_deref() == Ok("1");
+    // Diagnostic only: keep logical scopes and arithmetic unchanged.
+    let mut certified: BTreeMap<usize, BTreeSet<usize>> = BTreeMap::new();
+    // Opt-in experiment: maintain the original logical plan/caps separately
+    // from compact physical tables. No M1/M2, prior compact donor or default.
+    let axes_enabled = functional_enabled
+        && std::env::var("RAWMOCS_RESEARCH_EQUAL_AXIS_CENSUS").as_deref() == Ok("1");
+    let quotient = cfg!(feature = "quotient-axis-research") && axes_enabled
+        && std::env::var("RAWMOCS_RESEARCH_QUOTIENT").as_deref() == Ok("1");
+    let mut logical_sizes: BTreeMap<usize,usize> = if quotient {
+        tables.iter().map(|(id,f)| (*id,f.values.len())).collect()
+    } else { BTreeMap::new() };
+    let mut physical_live = if quotient {
+        tables.values().map(|f| f.values.capacity()).sum::<usize>()
+    } else { 0 };
+    let mut physical_peak = physical_live + p.extra;
+    let mut physical_outputs = 0usize;
     let mut binary_ops = 0usize;
     let mut binary_visits = 0usize;
     let mut binary_join_visits = 0usize;
@@ -1480,16 +1525,40 @@ fn execute_impl_compact<const BINARY: bool>(
         if cost.work > WORK || cost.peak > LIVE || cost.width > WIDTH {
             return Err("execution cap".into());
         }
+        let mut propagated_mask = 0usize;
+        if axes_enabled {
+            for (ax, var) in op.out.iter().enumerate() {
+                if op.ids.iter().zip(bucket.iter()).all(|(id,f)|
+                    !f.scope.contains(var) || certified.get(id).is_some_and(|s| s.contains(var))) {
+                    propagated_mask |= 1usize << ax;
+                }
+            }
+        }
+        // Borrow the original logical scope when no compression occurs. No
+        // allocation for this map in default/feature-off/research-off routes.
+        let physical_out: std::borrow::Cow<'_, [usize]> =
+            if quotient && propagated_mask != 0 {
+                std::borrow::Cow::Owned(op.out.iter().enumerate()
+                    .filter_map(|(j,v)| (propagated_mask & (1usize << j)==0).then_some(*v)).collect())
+            } else { std::borrow::Cow::Borrowed(&op.out) };
+        let physical_size = 1usize << physical_out.len();
+        let physical_before = physical_live;
         let mut indices = vec![0; bucket.len()];
         let mut pivots = vec![0usize; bucket.len()];
         let mut flips = Vec::new();
         for (i, f) in bucket.iter().enumerate() {
-            let mut b = vec![0usize; op.out.len()];
+            let mut b = vec![0usize; physical_out.len()];
             for (j, &u) in f.scope.iter().enumerate() {
                 if Some(u) == op.pivot {
                     pivots[i] = 1 << j;
                 } else {
-                    b[op.out.binary_search(&u).map_err(|_| "execution scope")?] = 1 << j;
+                    if let Ok(k) = physical_out.binary_search(&u) { b[k] = 1 << j; }
+                    else if !quotient || op.out.binary_search(&u).is_err() {
+                        return Err("execution scope".into());
+                    }
+                    // A certified omitted output variable is fixed to its
+                    // representative value 0, never eliminated from the plan.
+
                 }
             }
             for j in 1..b.len() {
@@ -1530,7 +1599,8 @@ fn execute_impl_compact<const BINARY: bool>(
         let mut functional_donor = None;
         if functional_enabled && direct && op.pivot.is_some() && size >= 4096 {
             for (i, f) in bucket.iter().enumerate() {
-                if pivots[i] != 0 && f.values.len().saturating_mul(4) <= 2 * size
+                let donor_size = if quotient { logical_sizes[&op.ids[i]] } else { f.values.len() };
+                if pivots[i] != 0 && donor_size.saturating_mul(4) <= 2 * size
                     && total_pivot_functional(&f.values, pivots[i], || deadline(d))?
                 {
                     functional_donor = Some(i);
@@ -1572,7 +1642,7 @@ fn execute_impl_compact<const BINARY: bool>(
         let mut values = if compact_donor.is_some() {
             Vec::new()
         } else {
-            Vec::with_capacity(size)
+            Vec::with_capacity(physical_size)
         };
         #[cfg(feature = "m2-buffer-reuse")]
         let mut values = if buffer_donor.is_some() {
@@ -1580,7 +1650,7 @@ fn execute_impl_compact<const BINARY: bool>(
         } else {
             Vec::with_capacity(size)
         };
-        for m in 0..size {
+        for m in 0..physical_size {
             if m % 4096 == 0 {
                 deadline(d)?;
             }
@@ -1674,14 +1744,28 @@ fn execute_impl_compact<const BINARY: bool>(
             } else {
                 values.push(cell);
             }
-            if m + 1 < size {
+            if m + 1 < physical_size {
                 let bit = (m + 1).trailing_zeros() as usize;
                 for (i, x) in indices.iter_mut().enumerate() {
                     *x ^= flips[i][bit];
                 }
             }
         }
-        live = live + size - bucket.iter().map(|f| f.values.len()).sum::<usize>();
+        let census_before = live;
+        if quotient {
+            live = live + size - op.ids.iter().map(|id| logical_sizes[id]).sum::<usize>();
+            if values.len()!=physical_size { return Err("quotient output size".into()); }
+            physical_peak = physical_peak.max(physical_before + values.capacity() + p.extra);
+            physical_live = physical_before + values.capacity() - bucket.iter().map(|f| f.values.capacity()).sum::<usize>();
+            physical_outputs += physical_size;
+            eprintln!("RESEARCH_QUOTIENT {} {} {} {} {} {} {} {:?}",op.dst,size,physical_size,values.capacity(),physical_before,physical_live,physical_peak,physical_out);
+        } else {
+            live = live + size - bucket.iter().map(|f| f.values.len()).sum::<usize>();
+        }
+        if quotient {
+            for id in &op.ids { logical_sizes.remove(id); }
+            logical_sizes.insert(op.dst,size);
+        }
         if let Some(i) = compact_donor {
             values = std::mem::take(&mut bucket[i].values);
             values.truncate(size);
@@ -1716,16 +1800,48 @@ fn execute_impl_compact<const BINARY: bool>(
                 }
             }
         }
+        // Read-only diagnostic; logical keys, physical factors and all
+        // operations remain identical to the original signed candidate.
+        if axes_enabled {
+            let mut axis_mask = 0usize;
+            let mut checks = 0usize;
+            axis_mask |= propagated_mask;
+            if size >= 4096 {
+                for (ax,var) in physical_out.iter().enumerate() {
+                    let logical_bit = 1usize << op.out.binary_search(var).map_err(|_| "quotient scan scope")?;
+                    if propagated_mask & logical_bit != 0 { continue; }
+                    let bit = 1usize << ax;
+                    let low = bit - 1;
+                    let mut ok = true;
+                    for m in 0..physical_size/2 {
+                        if m % 4096 == 0 { deadline(d)?; }
+                        let i = (m & low) | ((m & !low) << 1);
+                        checks += 1;
+                        if !census_same_cell(&values[i],&values[i | bit]) {
+                            ok = false; break;
+                        }
+                    }
+                    if ok { axis_mask |= logical_bit; }
+                }
+            }
+            for id in &op.ids { certified.remove(id); }
+            certified.insert(op.dst, op.out.iter().enumerate().filter_map(|(i,v)| ((axis_mask & (1usize << i)) != 0).then_some(*v)).collect());
+            eprintln!("RESEARCH_HYBRID_AXIS {} {} {} {} {} {:?} {:?}", op.dst,size,axis_mask,propagated_mask,checks,op.ids,op.out);
+            eprintln!("RESEARCH_EQUAL_AXIS {} {} {} {} {} {} {} {} {:?}", op.dst,size,values.capacity(),census_before,live,p.extra,axis_mask,checks,op.ids);
+        }
         tables.insert(
             op.dst,
             Factor {
-                scope: op.out.clone(),
+                scope: physical_out.into_owned(),
                 values,
             },
         );
     }
     if cost != p.cost {
         return Err("plan replay drift".into());
+    }
+    if quotient {
+        eprintln!("RESEARCH_QUOTIENT_COMPLETE logical_peak={} physical_peak={} output_cells={}",cost.peak,physical_peak,physical_outputs);
     }
     if BINARY {
         let stats = diagnostics.binary.get_or_insert_with(Default::default);

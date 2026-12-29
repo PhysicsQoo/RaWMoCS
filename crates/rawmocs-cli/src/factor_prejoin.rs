@@ -938,8 +938,143 @@ fn plan_words<const N: usize>(
     retained: usize,
     d: Control<'_>,
 ) -> Result<Option<Plan>, String> {
-    plan_words_impl::<N, true>(fs, nodes, policy, retained, d)
+    plan_words_mask::<N>(fs, nodes, policy, retained, d)
 }
+fn plan_words_mask<const N: usize>(
+    fs: &[Factor<R>],
+    nodes: &Scope,
+    policy: (Option<usize>, bool),
+    retained: usize,
+    d: Control<'_>,
+) -> Result<Option<Plan>, String> {
+    let vars: Vec<_> = nodes.iter().copied().collect();
+    if vars.len() > 64 * N || vars.len() > RESIDUAL_CAP {
+        return Err("plan mask cap".into());
+    }
+    let mut graph = vec![Mask::<N>::empty(); vars.len()];
+    let mut active = Mask::<N>::empty();
+    for i in 0..vars.len() {
+        active.insert(i);
+    }
+    // Single exact scope representation during planning. Local mask indices
+    // follow sorted original variable IDs; BTreeMap retains factor-ID order.
+    let mut scopes: BTreeMap<usize, Mask<N>> = BTreeMap::new();
+    for (id, f) in fs.iter().enumerate() {
+        let mut m = Mask::<N>::empty();
+        for v in &f.scope {
+            m.insert(vars.binary_search(v).map_err(|_| "plan owner")?);
+        }
+        for i in m.indices() {
+            let mut nb = m;
+            nb.remove(i);
+            graph[i].union(nb);
+        }
+        scopes.insert(id, m);
+    }
+    let mut live = fs.iter().map(|f| f.values.len()).sum::<usize>();
+    let extra = retained + live;
+    let mut cost = Cost {
+        peak: live + extra,
+        ..Cost::default()
+    };
+    let mut ops = Vec::new();
+    let mut next = scopes.len();
+    while active.count() != 0 {
+        deadline(d)?;
+        let i = active
+            .indices()
+            .min_by_key(|&i| {
+                let nb = graph[i];
+                let degree = nb.count();
+                let fill = if policy.0.is_some() {
+                    fill_words(&graph, nb)
+                } else {
+                    0
+                };
+                let v = vars[i];
+                (
+                    policy.0.map_or(degree, |p| fill + p * degree),
+                    degree,
+                    if policy.1 { usize::MAX - v } else { v },
+                )
+            })
+            .ok_or("plan pivot")?;
+        let v = vars[i];
+        let neighbors = graph[i];
+        let degree = neighbors.count();
+        if degree > WIDTH {
+            return Ok(None);
+        }
+        cost.width = cost.width.max(degree);
+        active.remove(i);
+        graph[i] = Mask::empty();
+        let mut bucket: Vec<_> = scopes
+            .iter()
+            .filter(|(_, s)| (s.0[i / 64] & (1u64 << (i % 64))) != 0)
+            .map(|(&id, s)| (id, *s))
+            .collect();
+        for (i, _) in &bucket {
+            scopes.remove(i);
+        }
+        while bucket.len() > 2 {
+            let mut best = None;
+            for i in 0..bucket.len() {
+                for j in i + 1..bucket.len() {
+                    let n = bucket[i].1.union_count(bucket[j].1);
+                    if n < degree && best.is_none_or(|k| (n, i, j) < k) {
+                        best = Some((n, i, j));
+                    }
+                }
+            }
+            let Some((n, i, j)) = best else {
+                break;
+            };
+            let size = 1usize << n;
+            if live + size + extra > LIVE {
+                break;
+            }
+            let (ib, b) = bucket.remove(j);
+            let (ia, a) = bucket.remove(i);
+            let mut u = a;
+            u.union(b);
+            cost.work += 2 * size;
+            cost.peak = cost.peak.max(live + size + extra);
+            cost.joins += 1;
+            live = live + size - (1 << a.count()) - (1 << b.count());
+            ops.push(Op {
+                ids: vec![ia, ib],
+                dst: next,
+                out: u.indices().map(|j| vars[j]).collect(),
+                pivot: None,
+            });
+            bucket.push((next, u));
+            next += 1;
+        }
+        let size = 1usize << degree;
+        cost.work += 2 * size * bucket.len();
+        cost.peak = cost.peak.max(live + size + extra);
+        if cost.work > WORK || cost.peak > LIVE {
+            return Ok(None);
+        }
+        live = live + size - bucket.iter().map(|(_, s)| 1usize << s.count()).sum::<usize>();
+        ops.push(Op {
+            ids: bucket.iter().map(|(i, _)| *i).collect(),
+            dst: next,
+            out: neighbors.indices().map(|j| vars[j]).collect(),
+            pivot: Some(v),
+        });
+        scopes.insert(next, neighbors);
+        next += 1;
+        for j in neighbors.indices() {
+            graph[j].remove(i);
+            let mut fill = neighbors;
+            fill.remove(j);
+            graph[j].union(fill);
+        }
+    }
+    Ok(Some(Plan { ops, cost, extra }))
+}
+#[cfg(test)]
 fn plan_words_impl<const N: usize, const MASK_PAIRS: bool>(
     fs: &[Factor<R>],
     nodes: &Scope,
@@ -2299,7 +2434,9 @@ mod tests {
                         let b =
                             plan_words_impl::<4, true>(&fs, &nodes, (p, reverse), 0, d).unwrap();
                         assert_eq!(a, b);
+                        assert_eq!(a, plan_words_mask::<4>(&fs, &nodes, (p, reverse), 0, d).unwrap());
                         if n <= 64 {
+                            assert_eq!(a, plan_words_mask::<1>(&fs, &nodes, (p, reverse), 0, d).unwrap());
                             assert_eq!(
                                 a,
                                 plan_words_impl::<1, true>(&fs, &nodes, (p, reverse), 0, d)

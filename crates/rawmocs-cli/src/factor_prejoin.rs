@@ -938,11 +938,6 @@ fn plan_words<const N: usize>(
     retained: usize,
     d: Control<'_>,
 ) -> Result<Option<Plan>, String> {
-    #[cfg(feature = "row-pair-research")]
-    if std::env::var("RAWMOCS_ROW_PAIR_RESEARCH").as_deref()==Ok("1") {
-        let mut stats=RowScout::default();
-        return plan_words_impl_row::<N,true,true>(fs,nodes,policy,retained,d,&mut stats);
-    }
     plan_words_impl::<N, true>(fs, nodes, policy, retained, d)
 }
 fn plan_words_impl<const N: usize, const MASK_PAIRS: bool>(
@@ -954,6 +949,12 @@ fn plan_words_impl<const N: usize, const MASK_PAIRS: bool>(
 ) -> Result<Option<Plan>, String> {
     let mut stats = RowScout::default();
     plan_words_impl_row::<N, MASK_PAIRS, false>(fs, nodes, policy, retained, d, &mut stats)
+}
+
+// Scope the optional cache to genuinely large buckets; smaller buckets
+// remain on the original scan. The bound caps metadata, not solver resources.
+fn row_pair_eligible(size: usize) -> bool {
+    (64..=512).contains(&size)
 }
 
 #[derive(Default, Debug)]
@@ -1053,7 +1054,7 @@ fn plan_words_impl_row<const N: usize, const MASK_PAIRS: bool, const ROW: bool>(
             }
         }
         stats.max_bucket=stats.max_bucket.max(bucket.len());
-        let use_rows=ROW && (16..=512).contains(&bucket.len());
+        let use_rows=ROW && row_pair_eligible(bucket.len());
         // One exact minimum among later live IDs per row. Stable ID order
         // is exactly the original survivor/append position order.
         let mut rows: Vec<Option<(usize,usize)>>=Vec::new();
@@ -1186,6 +1187,53 @@ fn choose(
     local: &Cost,
     d: Control<'_>,
 ) -> Result<Selected, String> {
+    #[cfg(feature="row-pair-research")]
+    if std::env::var("RAWMOCS_ROW_PAIR_RESEARCH").as_deref()==Ok("1") {
+        return choose_row_scoped(fs,nodes,scalar,local,d);
+    }
+    choose_with_planner(fs, nodes, scalar, local, d, plan)
+}
+
+// Restrict only removes scope axes and factors. At every subsequent
+// elimination a bucket is removed and at most one replacement scope is
+// inserted; a surviving variable in the replacement was in at least one
+// removed scope. Thus owner incidence never increases. The maximum on the
+// initial residual bounds every later bucket in every restricted leaf.
+#[cfg(feature="row-pair-research")]
+fn initial_incidence_max(fs:&[Factor<R>], nodes:&Scope)->Result<usize,String> {
+    let vars:Vec<_>=nodes.iter().copied().collect();
+    let mut counts=vec![0usize;vars.len()];
+    for f in fs {
+        for v in &f.scope {
+            let i=vars.binary_search(v).map_err(|_|"incidence owner")?;
+            counts[i]=counts[i].checked_add(1).ok_or("incidence overflow")?;
+        }
+    }
+    Ok(counts.into_iter().max().unwrap_or(0))
+}
+
+#[cfg(feature="row-pair-research")]
+fn choose_row_scoped(fs:&[Factor<R>],nodes:&Scope,scalar:&Cell<R>,local:&Cost,d:Control<'_>)
+    ->Result<Selected,String> {
+    deadline(d)?;
+    if initial_incidence_max(fs,nodes)?<64 {
+        // Exact original planner code path, not just a row kernel mode that
+        // happens to decline each bucket. No per-plan env lookup.
+        return choose_with_planner(fs,nodes,scalar,local,d,plan);
+    }
+    choose_with_planner(fs,nodes,scalar,local,d,|f,n,p,r,d|{
+        let mut stats=RowScout::default();
+        if n.len()<=64 {plan_words_impl_row::<1,true,true>(f,n,p,r,d,&mut stats)}
+        else {plan_words_impl_row::<4,true,true>(f,n,p,r,d,&mut stats)}
+    })
+}
+
+fn choose_with_planner<'a>(
+    fs: &[Factor<R>], nodes: &Scope, scalar: &Cell<R>, local: &Cost,
+    d: Control<'a>,
+    mut planner: impl FnMut(&[Factor<R>], &Scope, (Option<usize>, bool), usize, Control<'a>)
+        -> Result<Option<Plan>, String>,
+) -> Result<Selected, String> {
     let retained = fs.iter().map(|f| f.values.len()).sum::<usize>();
     let mut high: Vec<_> = nodes.iter().copied().collect();
     high.sort_by_key(|v| {
@@ -1223,7 +1271,7 @@ fn choose(
                 let mut leaf: Option<Plan> = None;
                 for p in [Some(0), Some(4), None] {
                     for reverse in [true, false] {
-                        if let Some(x) = plan(&f, &ns, (p, reverse), retained, d)? {
+                        if let Some(x) = planner(&f, &ns, (p, reverse), retained, d)? {
                             if leaf.as_ref().is_none_or(|b| {
                                 (x.cost.work, x.cost.peak, x.cost.width)
                                     < (b.cost.work, b.cost.peak, b.cost.width)
@@ -2993,5 +3041,60 @@ fn research_row_pair_order_source_bound() {
             }
         }
         eprintln!("ROW_SCOUT path={path} nodes={} factors={} local={:?} rows={:?}",nodes.len(),fs.len(),local_cost,rows);
+    }
+}
+
+#[cfg(test)]
+#[test]
+#[ignore = "external source-bound research fixtures"]
+fn research_row_guard_full_chooser() {
+    let input=std::env::var("RAWMOCS_ROW_FIXTURES").unwrap();
+    assert!(!row_pair_eligible(18) && !row_pair_eligible(63) && row_pair_eligible(64)
+        && row_pair_eligible(479) && row_pair_eligible(512) && !row_pair_eligible(513));
+    for path in input.split(':') {
+        let raw=std::fs::read_to_string(path).unwrap();
+        let control=Control::from(Instant::now()+Duration::from_secs(60));
+        let p=parse_emitted(&raw,100).unwrap();
+        let (fs,nodes,scalar,local_cost)=local(&p,&raw,control).unwrap();
+        let mut off_stats=RowScout::default();
+        let t=Instant::now();
+        let off=choose_with_planner(&fs,&nodes,&scalar,&local_cost,control,|f,n,p,r,d| {
+            if n.len()<=64 {plan_words_impl_row::<1,true,false>(f,n,p,r,d,&mut off_stats)}
+            else {plan_words_impl_row::<4,true,false>(f,n,p,r,d,&mut off_stats)}
+        }).unwrap();
+        let off_ns=t.elapsed().as_nanos();
+        let mut on_stats=RowScout::default();
+        let t=Instant::now();
+        let on=choose_with_planner(&fs,&nodes,&scalar,&local_cost,control,|f,n,p,r,d| {
+            if n.len()<=64 {plan_words_impl_row::<1,true,true>(f,n,p,r,d,&mut on_stats)}
+            else {plan_words_impl_row::<4,true,true>(f,n,p,r,d,&mut on_stats)}
+        }).unwrap();
+        let on_ns=t.elapsed().as_nanos();
+        assert_eq!(off,on);
+        eprintln!("FULL_CHOOSE {path} residual={} cuts={} plans={} cost={:?} off={:?} on={:?} ns={off_ns},{on_ns}",nodes.len(),off.0.len(),off.1.len(),off.2,off_stats,on_stats);
+    }
+}
+
+#[cfg(all(test,feature="row-pair-research"))]
+#[test]
+#[ignore = "requires original archived CNF fixtures"]
+fn research_row_incidence_gate() {
+    for path in std::env::var("RAWMOCS_ROW_FIXTURES").unwrap().split(':') {
+        let raw=std::fs::read_to_string(path).unwrap();
+        let d=Control::from(Instant::now()+Duration::from_secs(60));
+        let p=parse_emitted(&raw,100).unwrap();
+        let (fs,nodes,scalar,local_cost)=local(&p,&raw,d).unwrap();
+        let max=initial_incidence_max(&fs,&nodes).unwrap();
+        let expected=path.contains("grover6");
+        assert_eq!(max>=64,expected);
+        let mut stat=RowScout::default();
+        let off=choose_with_planner(&fs,&nodes,&scalar,&local_cost,d,|f,n,p,r,d|{
+            if n.len()<=64 {plan_words_impl_row::<1,true,false>(f,n,p,r,d,&mut stat)}
+            else {plan_words_impl_row::<4,true,false>(f,n,p,r,d,&mut stat)}
+        }).unwrap();
+        assert!(stat.max_bucket<=max);
+        let on=choose_row_scoped(&fs,&nodes,&scalar,&local_cost,d).unwrap();
+        assert_eq!(off,on);
+        eprintln!("INCIDENCE {path} residual={} initial_max={max} max_actual_bucket={} dispatch={expected} exact_selected=true",nodes.len(),stat.max_bucket);
     }
 }

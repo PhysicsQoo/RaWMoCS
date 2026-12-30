@@ -1489,6 +1489,59 @@ fn execute_impl<const BINARY: bool>(
     execute_impl_diagnostic::<BINARY>(fs, scalar, p, bits, d, &mut SolveDiagnostics::legacy())
 }
 
+// Scope-only optimistic leaf peak. This does not promise allocator/RSS
+// savings, and capacity checks still run on each real donor in the executor.
+// Separate leaves are minimized independently; the maximum per-leaf ideal
+// peak is globally achievable in the logical model, but the union need not
+// be globally inclusion-minimal when a smaller leaf is not limiting.
+fn compact_leaf_ideal_peak(
+    fs: &[Factor<R>],
+    plan: &Plan,
+    min_cells: usize,
+    d: Control<'_>,
+) -> Result<usize, String> {
+    let mut tables: BTreeMap<usize, (&[usize], usize)> = fs
+        .iter()
+        .enumerate()
+        .map(|(i, f)| (i, (f.scope.as_slice(), f.values.len())))
+        .collect();
+    let mut live = tables.values().map(|x| x.1).sum::<usize>();
+    let mut base = live + plan.extra;
+    let mut ideal = base;
+    for op in &plan.ops {
+        deadline(d)?;
+        let mut consumed = 0usize;
+        let size = 1usize << op.out.len();
+        let mut eligible = false;
+        for id in &op.ids {
+            let (scope, len) = tables.remove(id).ok_or("compact peak owner")?;
+            consumed += len;
+            if op.ids.len() == 2 && size >= min_cells {
+                if let Some(pivot) = op.pivot {
+                    eligible |= len == 2 * size
+                        && scope.len() == op.out.len() + 1
+                        && scope.contains(&pivot)
+                        && scope
+                            .iter()
+                            .copied()
+                            .filter(|v| *v != pivot)
+                            .eq(op.out.iter().copied());
+                }
+            }
+        }
+        let normal = live + size + plan.extra;
+        base = base.max(normal);
+        ideal = ideal.max(if eligible { live + plan.extra } else { normal });
+        live = live + size - consumed;
+        tables.insert(op.dst, (op.out.as_slice(), size));
+    }
+    if base != plan.cost.peak {
+        return Err("compact peak plan drift".into());
+    }
+    Ok(ideal)
+}
+
+
 fn execute_impl_diagnostic<const BINARY: bool>(
     fs: Vec<Factor<R>>,
     scalar: Cell<R>,
@@ -1497,6 +1550,30 @@ fn execute_impl_diagnostic<const BINARY: bool>(
     d: Control<'_>,
     diagnostics: &mut SolveDiagnostics,
 ) -> Result<Cell<C>, String> {
+    let mut compact_hits = 0;
+    // R2 private candidate only. Public and legacy callers remain unchanged.
+    execute_impl_compact::<BINARY>(fs, scalar, p, bits, d, diagnostics, None, &mut compact_hits)
+}
+
+fn execute_impl_compact<const BINARY: bool>(
+    fs: Vec<Factor<R>>,
+    scalar: Cell<R>,
+    p: &Plan,
+    bits: u32,
+    d: Control<'_>,
+    diagnostics: &mut SolveDiagnostics,
+    compact_min: Option<usize>,
+    compact_hits: &mut usize,
+) -> Result<Cell<C>, String> {
+    // An explicitly selected donor strategy never composes with another executor.
+    let compact_min = compact_min.filter(|_| {
+        BINARY && !cfg!(feature = "m1-last-use-reuse") && !cfg!(feature = "m2-buffer-reuse")
+    });
+    let compact_ideal_peak = if let Some(min_cells) = compact_min {
+        Some(compact_leaf_ideal_peak(&fs, p, min_cells, d)?)
+    } else {
+        None
+    };
     let mut tables: BTreeMap<usize, Factor<C>> = fs
         .into_iter()
         .enumerate()
@@ -1526,7 +1603,8 @@ fn execute_impl_diagnostic<const BINARY: bool>(
     let (mut left, mut right) = (C::one(bits), C::one(bits));
     // Keep the existing virtual replay Cost (conservative for the detached
     // producer), and leave default/legacy/M1/M2 behavior untouched.
-    let pair = if BINARY
+    let pair = if compact_min.is_none()
+        && BINARY
         && !cfg!(feature = "m1-last-use-reuse")
         && diagnostics.legacy_stderr
         && std::env::var("RAWMOCS_RESEARCH_DEFERRED_EE").as_deref() == Ok("1")
@@ -1633,7 +1711,7 @@ fn execute_impl_diagnostic<const BINARY: bool>(
             return Err("execution cap".into());
         }
         let mut indices = vec![0; bucket.len()];
-        let mut pivots = vec![0; bucket.len()];
+        let mut pivots = vec![0usize; bucket.len()];
         let mut flips = Vec::new();
         for (i, f) in bucket.iter().enumerate() {
             let mut b = vec![0usize; op.out.len()];
@@ -1679,6 +1757,24 @@ fn execute_impl_diagnostic<const BINARY: bool>(
             pivots[i] == 0 && bucket[i].values.len() == size && bucket[i].values.capacity() == size
         });
         let direct = BINARY && bucket.len() == 2;
+        // Exact-capacity sorted full donor, with arbitrary eliminated pivot bit.
+        let compact_donor = if direct
+            && op.pivot.is_some()
+            && compact_min.is_some_and(|min_cells| size >= min_cells)
+            && compact_ideal_peak.is_some_and(|ideal| live + size + p.extra > ideal)
+        {
+            bucket.iter().enumerate().position(|(i, f)| {
+                pivots[i].is_power_of_two()
+                    && pivots[i] <= size
+                    && f.scope.len() == op.out.len() + 1
+                    && f.scope.iter().copied().filter(|v| Some(*v) != op.pivot)
+                        .eq(op.out.iter().copied())
+                    && f.values.len() == 2 * size
+                    && f.values.capacity() == 2 * size
+            })
+        } else {
+            None
+        };
         if direct {
             binary_ops += 1;
             binary_visits += size * if op.pivot.is_some() { 2 } else { 1 };
@@ -1687,7 +1783,7 @@ fn execute_impl_diagnostic<const BINARY: bool>(
             }
         }
         #[cfg(not(feature = "m2-buffer-reuse"))]
-        let mut values = Vec::with_capacity(size);
+        let mut values = if compact_donor.is_some() { Vec::new() } else { Vec::with_capacity(size) };
         #[cfg(feature = "m2-buffer-reuse")]
         let mut values = if buffer_donor.is_some() {
             Vec::new()
@@ -1697,6 +1793,15 @@ fn execute_impl_diagnostic<const BINARY: bool>(
         for m in 0..size {
             if m % 4096 == 0 {
                 deadline(d)?;
+            }
+            // Validate the map before either branch, even if output is absent.
+            if let Some(i) = compact_donor {
+                let pivot = pivots[i];
+                let low_mask = pivot - 1;
+                let mapped = (m & low_mask) | ((m & !low_mask) << 1);
+                if indices[i] != mapped || mapped < m || (mapped | pivot) >= 2 * size {
+                    return Err("pivot compact index invariant".into());
+                }
             }
             let mut branch = |positive: bool, x: &mut C| {
                 if direct {
@@ -1728,6 +1833,13 @@ fn execute_impl_diagnostic<const BINARY: bool>(
                 _ => None,
             };
             let cell = result.map(|x| {
+                if let Some(i) = compact_donor {
+                    if let Some(mut owned) = bucket[i].values[indices[i]].take() {
+                        owned.re.assign(&x.re);
+                        owned.im.assign(&x.im);
+                        return owned;
+                    }
+                }
                 #[cfg(feature = "m1-last-use-reuse")]
                 if recycle.is_empty() {
                     if let Some(i) = donor {
@@ -1761,7 +1873,11 @@ fn execute_impl_diagnostic<const BINARY: bool>(
                 values.push(cell);
             }
             #[cfg(not(feature = "m2-buffer-reuse"))]
-            values.push(cell);
+            if let Some(i) = compact_donor {
+                bucket[i].values[m] = cell;
+            } else {
+                values.push(cell);
+            }
             if m + 1 < size {
                 let bit = (m + 1).trailing_zeros() as usize;
                 for (i, x) in indices.iter_mut().enumerate() {
@@ -1770,6 +1886,12 @@ fn execute_impl_diagnostic<const BINARY: bool>(
             }
         }
         live = live + size - bucket.iter().map(|f| f.values.len()).sum::<usize>();
+        if let Some(i) = compact_donor {
+            values = std::mem::take(&mut bucket[i].values);
+            values.truncate(size);
+            values.shrink_to_fit();
+            *compact_hits += 1;
+        }
         #[cfg(feature = "m2-buffer-reuse")]
         if let Some(i) = buffer_donor {
             values = std::mem::take(&mut bucket[i].values);
@@ -2994,5 +3116,79 @@ mod deferred_ee_research_tests {
         let mut q = p.clone();
         q.ops[3].ids.push(22);
         assert!(deferred_pair(&q).is_none());
+    }
+}
+
+
+#[cfg(test)]
+mod peak_donor_research_tests {
+    use super::*;
+
+    fn same_stored(a: &Cell<C>, b: &Cell<C>) {
+        match (a, b) {
+            (None, None) => {}
+            (Some(a), Some(b)) => {
+                assert_eq!(a.re, b.re);
+                assert_eq!(a.im, b.im);
+                assert_eq!(a.re.prec(), b.re.prec());
+                assert_eq!(a.im.prec(), b.im.prec());
+                assert_eq!(a.re.is_sign_negative(), b.re.is_sign_negative());
+                assert_eq!(a.im.is_sign_negative(), b.im.is_sign_negative());
+            }
+            _ => panic!("support changed"),
+        }
+    }
+
+    #[test]
+    fn peak_donor_all_pivot_positions_support_and_no_hit() {
+        let zero = (Rational::from(0), Rational::from(0));
+        let c = (decimal("-0.125").unwrap(), decimal("0.375").unwrap());
+        let q = (decimal("0.25").unwrap(), decimal("-0.5").unwrap());
+        for pivot in 1..=3 {
+            let out: Vec<_> = (1..=3).filter(|x| *x != pivot).collect();
+            let p = Plan {
+                ops: vec![
+                    Op { ids: vec![0,1], dst:2, out:out.clone(), pivot:Some(pivot) },
+                    Op { ids: vec![2], dst:3, out:vec![out[1]], pivot:Some(out[0]) },
+                    Op { ids: vec![3], dst:4, out:vec![], pivot:Some(out[1]) },
+                ],
+                cost: Cost {width:2,work:22,peak:20,joins:0},
+                extra:0,
+            };
+            for a in [
+                vec![None,Some(c.clone()),Some(zero.clone()),Some(one()),
+                    Some(q.clone()),Some(c.clone()),None,Some(q.clone())],
+                vec![None;8],
+                vec![Some(zero.clone());8],
+            ] {
+                let b = vec![Some(one()),Some(q.clone()),Some(c.clone()),Some(one()),
+                    Some(c.clone()),Some(one()),Some(q.clone()),Some(c.clone())];
+                let mut exact = None;
+                for (x,y) in a.iter().zip(&b) {
+                    let term = match (x,y) { (Some(x),Some(y)) => Some(rmul_full_reference(x,y).unwrap()), _ => None };
+                    exact = radd(exact,term).unwrap();
+                }
+                let fs = vec![Factor {scope:vec![1,2,3],values:a}, Factor {scope:vec![1,2,3],values:b}];
+                for bits in [100,432] {
+                    let d = Control::from(Instant::now() + Duration::from_secs(5));
+                    assert_eq!(compact_leaf_ideal_peak(&fs,&p,1,d).unwrap(),16);
+                    assert_eq!(compact_leaf_ideal_peak(&fs,&p,65_536,d).unwrap(),20);
+                    let baseline = execute_impl_diagnostic::<true>(fs.clone(),Some(one()),&p,bits,d,&mut SolveDiagnostics::default()).unwrap();
+                    same_stored(&baseline, &mpfr(exact.clone(),bits));
+                    let mut hits=0;
+                    let candidate=execute_impl_compact::<true>(fs.clone(),Some(one()),&p,bits,d,&mut SolveDiagnostics::default(),Some(1),&mut hits).unwrap();
+                    same_stored(&baseline,&candidate);
+                    assert_eq!(hits, usize::from(!cfg!(feature="m1-last-use-reuse") && !cfg!(feature="m2-buffer-reuse")));
+                    let mut hits=0;
+                    let no_hit=execute_impl_compact::<true>(fs.clone(),Some(one()),&p,bits,d,&mut SolveDiagnostics::default(),Some(65_536),&mut hits).unwrap();
+                    same_stored(&baseline,&no_hit);
+                    assert_eq!(hits,0);
+                    let mut hits=0;
+                    let reference=execute_impl_compact::<false>(fs.clone(),Some(one()),&p,bits,d,&mut SolveDiagnostics::default(),Some(1),&mut hits).unwrap();
+                    same_stored(&baseline,&reference);
+                    assert_eq!(hits,0);
+                }
+            }
+        }
     }
 }

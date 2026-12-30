@@ -1266,6 +1266,180 @@ fn recycle_copy(pool: &mut Vec<C>, x: &C) -> C {
         x.clone()
     }
 }
+// Research-only delayed contraction, one non-adjacent binary E->E per leaf.
+// Returns virtual plan indices, not a new plan or arithmetic reassociation.
+fn deferred_pair(p: &Plan) -> Option<(usize, usize)> {
+    let mut best = None;
+    let mut by = BTreeMap::new();
+    let mut users = BTreeMap::<usize, Vec<usize>>::new();
+    for (i, o) in p.ops.iter().enumerate() {
+        for id in &o.ids {
+            users.entry(*id).or_default().push(i);
+        }
+    }
+    for (i, o) in p.ops.iter().enumerate() {
+        let candidate = (|| {
+            let inner = o.pivot?;
+            if o.ids.len() != 2 || o.ids[0] == o.ids[1] || o.out.contains(&inner) {
+                return None;
+            }
+            let a: &&Op = by.get(&o.ids[0])?;
+            let b: &&Op = by.get(&o.ids[1])?;
+            let uses = users.get(&o.dst)?;
+            if uses.len() != 1 || uses[0] <= i + 1 {
+                return None;
+            }
+            let j = uses[0];
+            let c = &p.ops[j];
+            let outer = c.pivot?;
+            if c.ids.len() != 2
+                || c.ids[0] == c.ids[1]
+                || !o.out.contains(&outer)
+                || c.out.contains(&outer)
+            {
+                return None;
+            }
+            let scope: Scope = c.out.iter().copied().chain([outer]).collect();
+            if scope.iter().copied().ne(o.out.iter().copied()) {
+                return None;
+            }
+            let u: Scope = a.out.iter().chain(&b.out).copied().collect();
+            if u != o.out.iter().copied().chain([inner]).collect() {
+                return None;
+            }
+            if o.ids
+                .iter()
+                .any(|x| users.get(x).is_none_or(|u| u.len() != 1 || u[0] != i))
+            {
+                return None;
+            }
+            let retained = (1usize << a.out.len()) + (1usize << b.out.len());
+            if retained > (1usize << o.out.len()) || o.out.len() < 12 {
+                return None;
+            }
+            Some((o.out.len(), i, j))
+        })();
+        if let Some(t) = candidate {
+            if best.is_none_or(|b: (usize, usize, usize)| t.0 > b.0) {
+                best = Some(t)
+            }
+        }
+        by.insert(o.dst, o);
+    }
+    best.map(|(_, i, j)| (i, j))
+}
+// per-input bit projections on the consumer output coordinates, with two
+// independent pivot bits. Prefix xor supports incremental binary counting.
+fn deferred_projection(
+    f: &Factor<C>,
+    c: &Op,
+    inner: usize,
+) -> Result<(Vec<usize>, usize, usize), String> {
+    let mut flip = vec![0; c.out.len()];
+    let (mut ip, mut op) = (0, 0);
+    for (j, &v) in f.scope.iter().enumerate() {
+        if v == inner {
+            ip = 1 << j
+        } else if Some(v) == c.pivot {
+            op = 1 << j
+        } else {
+            flip[c.out.binary_search(&v).map_err(|_| "deferred scope")?] = 1 << j
+        }
+    }
+    for j in 1..flip.len() {
+        flip[j] ^= flip[j - 1];
+    }
+    Ok((flip, ip, op))
+}
+fn deferred_output(
+    pair: (&Op, &Op),
+    inputs: &[Factor<C>],
+    sib: &Factor<C>,
+    bits: u32,
+    d: Control<'_>,
+    scratch: &mut Scratch,
+    recycle: &mut Vec<C>,
+) -> Result<Vec<Cell<C>>, String> {
+    let (prod, cons) = pair;
+    if inputs.len() != 2 || sib.scope.contains(&prod.pivot.ok_or("deferred pivot")?) {
+        return Err("deferred scope".into());
+    }
+    let inner = prod.pivot.ok_or("deferred pivot")?;
+    let projection = [
+        deferred_projection(&inputs[0], cons, inner)?,
+        deferred_projection(&inputs[1], cons, inner)?,
+        deferred_projection(sib, cons, inner)?,
+    ];
+    let mut idx = [0usize; 3];
+    let size = 1usize << cons.out.len();
+    let (mut pl, mut ph, mut low, mut high) =
+        (C::one(bits), C::one(bits), C::one(bits), C::one(bits));
+    let mut values = Vec::with_capacity(size);
+    let first = cons.ids[0] == prod.dst;
+    for m in 0..size {
+        if m % 4096 == 0 {
+            deadline(d)?
+        }
+        let mut branch = |positive: bool, dest: &mut C| {
+            let j0 = idx[0] | if positive { projection[0].2 } else { 0 };
+            let j1 = idx[1] | if positive { projection[1].2 } else { 0 };
+            let a = binary_branch(
+                scratch,
+                &mut pl,
+                &inputs[0].values[j0],
+                &inputs[1].values[j1],
+            );
+            let b = binary_branch(
+                scratch,
+                &mut ph,
+                &inputs[0].values[j0 | projection[0].1],
+                &inputs[1].values[j1 | projection[1].1],
+            );
+            let pv = match (a, b) {
+                (true, true) => {
+                    pl.re += &ph.re;
+                    pl.im += &ph.im;
+                    Some(&pl)
+                }
+                (true, false) => Some(&pl),
+                (false, true) => Some(&ph),
+                _ => None,
+            };
+            let j2 = idx[2] | if positive { projection[2].2 } else { 0 };
+            if let (Some(p), Some(s)) = (pv, &sib.values[j2]) {
+                if first {
+                    scratch.multiply_pair(dest, p, s)
+                } else {
+                    scratch.multiply_pair(dest, s, p)
+                }
+                true
+            } else {
+                false
+            }
+        };
+        let a = branch(false, &mut low);
+        let b = branch(true, &mut high);
+        let result = match (a, b) {
+            (true, true) => {
+                low.re += &high.re;
+                low.im += &high.im;
+                Some(&low)
+            }
+            (true, false) => Some(&low),
+            (false, true) => Some(&high),
+            _ => None,
+        };
+        values.push(result.map(|x| recycle_copy(recycle, x)));
+        if m + 1 < size {
+            let bit = (m + 1).trailing_zeros() as usize;
+            for i in 0..3 {
+                idx[i] ^= projection[i].0[bit]
+            }
+        }
+    }
+    Ok(values)
+}
+
 fn cadd(a: Cell<C>, b: Cell<C>) -> Cell<C> {
     match (a, b) {
         (Some(mut a), Some(b)) => {
@@ -1350,8 +1524,96 @@ fn execute_impl_diagnostic<const BINARY: bool>(
     let mut binary_visits = 0usize;
     let mut binary_join_visits = 0usize;
     let (mut left, mut right) = (C::one(bits), C::one(bits));
-    for op in &p.ops {
+    // Keep the existing virtual replay Cost (conservative for the detached
+    // producer), and leave default/legacy/M1/M2 behavior untouched.
+    let pair = if BINARY
+        && !cfg!(feature = "m1-last-use-reuse")
+        && diagnostics.legacy_stderr
+        && std::env::var("RAWMOCS_RESEARCH_DEFERRED_EE").as_deref() == Ok("1")
+        && p.cost.peak.saturating_add(recycle_cap).saturating_add(4) <= LIVE
+    {
+        deferred_pair(p)
+    } else {
+        None
+    };
+    let mut held: Option<Vec<Factor<C>>> = None;
+    for (step, op) in p.ops.iter().enumerate() {
         deadline(d)?;
+        if let Some((pi, ci)) = pair {
+            if step == pi {
+                let bucket = op
+                    .ids
+                    .iter()
+                    .map(|i| tables.remove(i).ok_or("deferred owner"))
+                    .collect::<Result<Vec<_>, _>>()?;
+                let size = 1usize << op.out.len();
+                let retained = bucket.iter().map(|f| f.values.len()).sum::<usize>();
+                if retained > size || held.is_some() {
+                    return Err("deferred live bound".into());
+                }
+                cost.peak = cost.peak.max(live + size + p.extra);
+                cost.width = cost.width.max(op.out.len());
+                cost.work += 2 * size * bucket.len();
+                if cost.work > WORK || cost.peak > LIVE || cost.width > WIDTH {
+                    return Err("execution cap".into());
+                }
+                live = live + size - retained;
+                binary_ops += 1;
+                binary_visits += 2 * size;
+                held = Some(bucket);
+                continue;
+            } else if step == ci {
+                let prod = &p.ops[pi];
+                let inputs = held.take().ok_or("deferred inputs missing")?;
+                let sid = *op
+                    .ids
+                    .iter()
+                    .find(|&&x| x != prod.dst)
+                    .ok_or("deferred sibling")?;
+                let sibling = tables.remove(&sid).ok_or("deferred sibling owner")?;
+                let size = 1usize << op.out.len();
+                let virtual_size = 1usize << prod.out.len();
+                cost.peak = cost.peak.max(live + size + p.extra);
+                cost.width = cost.width.max(op.out.len());
+                cost.work += 2 * size * 2;
+                if cost.work > WORK || cost.peak > LIVE || cost.width > WIDTH {
+                    return Err("execution cap".into());
+                }
+                let values = deferred_output(
+                    (prod, op),
+                    &inputs,
+                    &sibling,
+                    bits,
+                    d,
+                    &mut scratch,
+                    &mut recycle,
+                )?;
+                live = live + size - virtual_size - sibling.values.len();
+                binary_ops += 1;
+                binary_visits += 2 * size;
+                let retained = inputs.iter().map(|f| f.values.len()).sum::<usize>();
+                for f in inputs.into_iter().chain([sibling]) {
+                    if recycle.len() == recycle_cap {
+                        break;
+                    }
+                    for x in f.values.into_iter().flatten() {
+                        recycle.push(x);
+                        if recycle.len() == recycle_cap {
+                            break;
+                        }
+                    }
+                }
+                tables.insert(
+                    op.dst,
+                    Factor {
+                        scope: op.out.clone(),
+                        values,
+                    },
+                );
+                eprintln!("DEFERRED_EE producer={} consumer={} gap={} virtual_slots={} retained={} evaluated={}",prod.dst,op.dst,ci-pi,virtual_size,retained,2*size);
+                continue;
+            }
+        }
         #[allow(unused_mut)]
         let mut bucket: Vec<_> = op
             .ids
@@ -1537,6 +1799,9 @@ fn execute_impl_diagnostic<const BINARY: bool>(
                 values,
             },
         );
+    }
+    if held.is_some() {
+        return Err("deferred owner leak".into());
     }
     if cost != p.cost {
         return Err("plan replay drift".into());
@@ -2561,4 +2826,173 @@ fn m1_peak_reuse_requires_peak_and_structural_pressure() {
     assert!(!m1_peak_allowed(cap + 1, cap - 1, 1, 0)); // not at planned peak
     assert!(m1_peak_allowed(cap, cap - 5, 3, 2)); // exactly at big peak
     assert!(m1_peak_allowed(usize::MAX, usize::MAX - 1, 1, 1)); // bounded computation
+}
+
+#[cfg(test)]
+mod deferred_ee_research_tests {
+    use super::*;
+
+    // Independent coordinate-projection traversal, ordinary materialization.
+    fn reference(op: &Op, a: &Factor<C>, b: &Factor<C>, bits: u32) -> Factor<C> {
+        let mut scratch = Scratch::new(bits);
+        let mut values = Vec::new();
+        for m in 0..1usize << op.out.len() {
+            let mut branches = [None, None];
+            for (positive, slot) in branches.iter_mut().enumerate() {
+                let idx = |f: &Factor<C>| {
+                    f.scope.iter().enumerate().fold(0, |v, (j, u)| {
+                        let bit = if Some(*u) == op.pivot {
+                            positive
+                        } else {
+                            (m >> op.out.binary_search(u).unwrap()) & 1
+                        };
+                        v | (bit << j)
+                    })
+                };
+                let mut x = C::one(bits);
+                if binary_branch(&mut scratch, &mut x, &a.values[idx(a)], &b.values[idx(b)]) {
+                    *slot = Some(x)
+                }
+            }
+            let [l, r] = branches;
+            values.push(cadd(l, r));
+        }
+        Factor {
+            scope: op.out.clone(),
+            values,
+        }
+    }
+    #[test]
+    fn deferred_ee_preserves_support_rounding_and_zero_sign() {
+        let prod = Op {
+            ids: vec![0, 1],
+            dst: 3,
+            out: vec![1, 2],
+            pivot: Some(0),
+        };
+        for bits in [53, 100, 432] {
+            for k in 0..16 {
+                let value = |j: usize| -> Cell<C> {
+                    let pair = match j % 8 {
+                        0 => return None,
+                        1 => (-0.0, 0.0),
+                        2 => (0.0, -0.0),
+                        3 => (1.0, -0.0),
+                        4 => (-1.0, 0.0),
+                        5 => (0.0, 1.0),
+                        6 => (0.37, -0.23),
+                        _ => (-0.11, 0.71),
+                    };
+                    Some(C {
+                        re: Float::with_val(bits, pair.0),
+                        im: Float::with_val(bits, pair.1),
+                    })
+                };
+                let a = Factor {
+                    scope: vec![0, 1],
+                    values: (0..4).map(|j| value(j + k)).collect(),
+                };
+                let b = Factor {
+                    scope: vec![0, 2],
+                    values: (0..4).map(|j| value(j * 3 + k + 1)).collect(),
+                };
+                let sib = Factor {
+                    scope: vec![1, 2],
+                    values: (0..4).map(|j| value(j * 5 + k + 2)).collect(),
+                };
+                let temp = reference(&prod, &a, &b, bits);
+                for ids in [vec![3, 2], vec![2, 3]] {
+                    let cons = Op {
+                        ids,
+                        dst: 4,
+                        out: vec![2],
+                        pivot: Some(1),
+                    };
+                    let expected = if cons.ids[0] == 3 {
+                        reference(&cons, &temp, &sib, bits)
+                    } else {
+                        reference(&cons, &sib, &temp, bits)
+                    };
+                    let mut scratch = Scratch::new(bits);
+                    let actual = deferred_output(
+                        (&prod, &cons),
+                        &[a.clone(), b.clone()],
+                        &sib,
+                        bits,
+                        (Instant::now() + Duration::from_secs(5)).into(),
+                        &mut scratch,
+                        &mut Vec::new(),
+                    )
+                    .unwrap();
+                    for (x, y) in actual.iter().zip(expected.values.iter()) {
+                        match (x, y) {
+                            (Some(x), Some(y)) => {
+                                assert_eq!(x.re, y.re);
+                                assert_eq!(x.im, y.im);
+                                assert_eq!(x.re.is_sign_negative(), y.re.is_sign_negative());
+                                assert_eq!(x.im.is_sign_negative(), y.im.is_sign_negative());
+                            }
+                            (None, None) => {}
+                            _ => panic!("support mismatch"),
+                        }
+                    }
+                }
+            }
+        }
+    }
+    #[test]
+    fn deferred_ee_selection_rejects_extra_scope_and_duplicate_owner() {
+        let s: Vec<_> = (1..=12).collect();
+        let mut a = vec![0];
+        a.extend(1..=6);
+        let mut b = vec![0];
+        b.extend(7..=12);
+        let ops = vec![
+            Op {
+                ids: vec![10, 11],
+                dst: 20,
+                out: a,
+                pivot: None,
+            },
+            Op {
+                ids: vec![12, 13],
+                dst: 21,
+                out: b,
+                pivot: None,
+            },
+            Op {
+                ids: vec![20, 21],
+                dst: 22,
+                out: s.clone(),
+                pivot: Some(0),
+            },
+            Op {
+                ids: vec![14, 15],
+                dst: 23,
+                out: vec![1],
+                pivot: None,
+            },
+            Op {
+                ids: vec![22, 23],
+                dst: 24,
+                out: (2..=12).collect(),
+                pivot: Some(1),
+            },
+        ];
+        let p = Plan {
+            ops,
+            cost: Cost::default(),
+            extra: 0,
+        };
+        assert_eq!(deferred_pair(&p), Some((2, 4)));
+        let mut q = p.clone();
+        q.ops[4].out.push(13);
+        assert!(deferred_pair(&q).is_none());
+        let mut q = p.clone();
+        q.ops[3].ids.push(20);
+        assert!(deferred_pair(&q).is_none());
+        let mut q = p.clone();
+        q.ops[3].ids.push(22);
+        assert!(deferred_pair(&q).is_none());
+    }
 }

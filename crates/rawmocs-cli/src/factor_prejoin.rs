@@ -1352,8 +1352,7 @@ fn deferred_projection(
     Ok((flip, ip, op))
 }
 fn deferred_output(
-    prod: &Op,
-    cons: &Op,
+    pair: (&Op, &Op),
     inputs: &[Factor<C>],
     sib: &Factor<C>,
     bits: u32,
@@ -1361,6 +1360,7 @@ fn deferred_output(
     scratch: &mut Scratch,
     recycle: &mut Vec<C>,
 ) -> Result<Vec<Cell<C>>, String> {
+    let (prod, cons) = pair;
     if inputs.len() != 2 || sib.scope.contains(&prod.pivot.ok_or("deferred pivot")?) {
         return Err("deferred scope".into());
     }
@@ -1580,8 +1580,7 @@ fn execute_impl_diagnostic<const BINARY: bool>(
                     return Err("execution cap".into());
                 }
                 let values = deferred_output(
-                    prod,
-                    op,
+                    (prod, op),
                     &inputs,
                     &sibling,
                     bits,
@@ -2916,8 +2915,7 @@ mod deferred_ee_research_tests {
                     };
                     let mut scratch = Scratch::new(bits);
                     let actual = deferred_output(
-                        &prod,
-                        &cons,
+                        (&prod, &cons),
                         &[a.clone(), b.clone()],
                         &sib,
                         bits,

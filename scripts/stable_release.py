@@ -5,6 +5,8 @@ from urllib.error import HTTPError,URLError
 from release_source import REPO,api,digest,require,run,verify_assets,verify_release,releases,tag_commit,workflow_changes
 from release_python_source import verify_python_assets, archive_files
 from urllib.request import Request, urlopen
+from urllib.parse import urlsplit
+from email.parser import BytesParser
 from stable_crate_assets import verify_crate
 from wasm_release import NAME as WASM_NAME, validate_pin, read_zip, release_assets as wasm_assets
 from wheel_release import PLATFORMS, validate_pin as validate_wheel_pin, candidate_payload, reviewed_payload
@@ -22,7 +24,9 @@ STEPS={"crate":{"Verify version and source scope","Stage and verify exact single
        **{f"wheel-consumer-{p}":{"Verify and install exact wheel"} for p in PLATFORMS}}
 def validate_request(r):
     fields={"version","revision","admission_run","artifacts","notes"}
-    require(set(r)==fields|{"wasm","wheels"},"unified release request fields")
+    fields |= {"wasm","wheels"}
+    require(set(r) in (fields,fields|{"pypi"}),"unified release request fields")
+    require("pypi" not in r or r["pypi"] is True,"explicit PyPI channel approval")
     validate_wheel_pin(r["wheels"])
     validate_pin(r["wasm"])
     require(r["wasm"]["run"]==r["admission_run"],"WASM must share native package admission run")
@@ -169,6 +173,96 @@ def checked_state(r):
         except (HTTPError,URLError,TimeoutError):
             if n==5:raise
             time.sleep(3)
+def python_distributions(r, assets):
+    v = r["version"]
+    names = {f"rawmocs-{v}-cp312-cp312-{platform}.whl" for platform in PLATFORMS}
+    names.add(f"rawmocs-{v}.tar.gz")
+    require(names <= assets.keys() and all(assets[n] for n in names), "PyPI admitted distribution set")
+    return {n: assets[n] for n in sorted(names)}
+
+def verify_pypi_metadata(r, assets):
+    # Check discoverability in the admitted bytes, never edit wheel or sdist metadata.
+    v = r["version"]
+    url = "https://github.com/PhysicsQoo/RaWMoCS/releases"
+    for name, data in python_distributions(r, assets).items():
+        if name.endswith(".whl"):
+            with zipfile.ZipFile(io.BytesIO(data)) as z:
+                members = [n for n in z.namelist() if n.endswith(".dist-info/METADATA")]
+                require(len(members)==1, "PyPI wheel metadata identity")
+                metadata = z.read(members[0])
+        else:
+            metadata = archive_files(data,v)["PKG-INFO"]
+        msg = BytesParser().parsebytes(metadata)
+        require(msg.get_all("Name") == ["rawmocs"] and msg.get_all("Version") == [v],
+                "PyPI distribution name/version identity")
+        links = [tuple(part.strip() for part in x.split(",",1))
+                 for x in msg.get_all("Project-URL",[])]
+        require([link for link in links if link[0].lower()=="corresponding source"]
+                == [("Corresponding Source",url)], "PyPI corresponding source link absent or conflicting")
+
+def pypi_missing(r, assets, *, get_file=None):
+    """Read only: known filename, metadata hash, unyanked and exact downloaded bytes."""
+    get_file = get if get_file is None else get_file
+    dist = python_distributions(r, assets)
+    version = r["version"]
+    code, body = get_file(f"https://pypi.org/pypi/rawmocs/{version}/json")
+    if code == 404:
+        return dist
+    require(code == 200, "PyPI registry lookup failed")
+    doc = json.loads(body)
+    require(doc["info"]["name"].lower() == "rawmocs" and doc["info"]["version"] == version,
+            "PyPI project/version conflict")
+    present = set()
+    for row in doc["urls"]:
+        name = row["filename"]
+        require(name in dist and name not in present and row["yanked"] is False,
+                "PyPI unexpected, duplicate or yanked file")
+        require(row["digests"]["sha256"] == digest(dist[name]), "PyPI file hash conflict")
+        uri = urlsplit(row["url"])
+        require(uri.scheme == "https" and uri.netloc == "files.pythonhosted.org"
+                and uri.path.startswith("/packages/") and uri.path.rsplit("/",1)[-1] == name
+                and not uri.query and not uri.fragment, "PyPI file origin conflict")
+        code, remote = get_file(row["url"])
+        require(code == 200 and digest(remote) == digest(dist[name]), "PyPI downloaded bytes conflict")
+        present.add(name)
+    require(present, "PyPI claims a version without visible distributions")
+    return {name: data for name, data in dist.items() if name not in present}
+
+def authorize_pypi(r):
+    require(r.get("pypi") is True and os.environ.get("GITHUB_EVENT_NAME") == "workflow_dispatch",
+            "PyPI requires explicit channel approval and workflow dispatch")
+    return authorize()
+
+def stage_pypi(r, assets):
+    h = authorize_pypi(r)
+    require(preflight(r, assets) == "MATCH", "crate is not published and verified")
+    existing = releases("v"+r["version"])
+    require(len(existing) == 1 and existing[0]["draft"] is False, "GitHub corresponding source release is not public")
+    verify_release(existing[0],r,assets,False)
+    verify_pypi_metadata(r,assets)
+    missing = pypi_missing(r, assets)
+    require(head() == h, "main advanced before PyPI upload")
+    with open(os.environ["GITHUB_OUTPUT"],"a") as f:
+        if not missing:
+            print("needed=false",file=f)
+            return
+        dest = Path(tempfile.mkdtemp(prefix=".rawmocs-pypi-",dir=Path.cwd()))
+        # Exactly the same distributions approved by package admission; no builder.
+        for n, data in missing.items():
+            (dest/n).write_bytes(data)
+        print("needed=true",file=f)
+        print("directory="+dest.name,file=f)
+
+def verify_pypi(r, assets):
+    authorize_pypi(r)
+    for n in range(6):
+        if not pypi_missing(r, assets):
+            print("STABLE_PYPI_PUBLICATION_VERIFIED",r["version"],flush=True)
+            return
+        if n < 5:
+            time.sleep(3)
+    raise ValueError("PyPI incomplete; rerun with the same approved request after inspection")
+
 def preflight(r,assets):
     state=checked_state(r);tag="v"+r["version"];actual=tag_commit(tag);existing=releases(tag)
     require(len(existing)<=1 and actual in (None,r["revision"]),"conflicting tag/release")
@@ -240,12 +334,28 @@ def publish(r,assets):
     require(tag_commit(tag)==r["revision"],"published tag mismatch")
     print("STABLE_RELEASE_PUBLISHED_AND_TAG_VERIFIED",final["html_url"],flush=True)
 def main():
-    require(len(sys.argv)==2 and sys.argv[1] in ("validate","registry","publish"),"mode")
-    r=request();assets=prepare(r)
+    require(len(sys.argv)==2 and sys.argv[1] in ("validate","registry","publish","pypi-stage","pypi-verify"),"mode")
+    r=request()
+    if r.get("pypi"):
+        require(os.environ.get("GITHUB_EVENT_NAME") == "workflow_dispatch", "PyPI release requires workflow dispatch")
+    assets=prepare(r)
     if sys.argv[1]=="validate":
         state=preflight(r,assets)
         print("STABLE_REGISTRY_PREFLIGHT",state)
-        with open(os.environ["GITHUB_OUTPUT"],"a") as f:print("registry_state="+state,file=f)
+        if r.get("pypi"):
+            verify_pypi_metadata(r,assets)
+            missing=pypi_missing(r,assets)
+            if len(missing)<len(python_distributions(r,assets)):
+                existing=releases("v"+r["version"])
+                require(state=="MATCH" and len(existing)==1 and existing[0]["draft"] is False,
+                        "PyPI exists without the matching GitHub source release and crate")
+                verify_release(existing[0],r,assets,False)
+            print("PYPI_PREFLIGHT_MISSING_COUNT",len(missing))
+        with open(os.environ["GITHUB_OUTPUT"],"a") as f:
+            print("registry_state="+state,file=f)
+            print("pypi_requested="+str(r.get("pypi") is True).lower(),file=f)
     elif sys.argv[1]=="registry":registry(r,assets)
-    else:publish(r,assets)
+    elif sys.argv[1]=="publish":publish(r,assets)
+    elif sys.argv[1]=="pypi-stage":stage_pypi(r,assets)
+    else:verify_pypi(r,assets)
 if __name__=="__main__":main()

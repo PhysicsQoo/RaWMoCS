@@ -16,6 +16,128 @@ class StableReleaseTests(unittest.TestCase):
         with self.assertRaises(ValueError):validate_request(r)
         r=deepcopy(self.r);r["wheels"]["platforms"][next(iter(PLATFORMS))]["producer"]["id"]=r["artifacts"]["crate"]["id"]
         with self.assertRaises(ValueError):validate_request(r)
+    def test_pypi_expected_selection_and_partial_resume(self):
+        from stable_release import python_distributions, pypi_missing
+        names = [f"rawmocs-{self.v}-cp312-cp312-{p}.whl" for p in PLATFORMS]
+        names += [f"rawmocs-{self.v}.tar.gz"]
+        assets = {n: n.encode() for n in names}
+        assets["wheel-source.tar.gz"] = b"not for PyPI"
+        self.assertEqual(set(python_distributions(self.r, assets)), set(names))
+        rows = [{"filename": n, "digests": {"sha256": digest(assets[n])},
+                 "yanked": False, "url": f"https://files.pythonhosted.org/packages/mock/{n}"}
+                for n in names]
+        payload = {"info": {"name": "rawmocs", "version": self.v}, "urls": rows}
+        lookup = lambda url: (404, b"") if "pypi.org/" in url else (200, assets[url.rsplit("/", 1)[-1]])
+        self.assertEqual(set(pypi_missing(self.r, assets, get_file=lookup)), set(names))
+        from json import dumps
+        def registry(rows):
+            return lambda url: (200, dumps(payload | {"urls": rows}).encode()) if "pypi.org/" in url else lookup(url)
+        self.assertEqual(set(pypi_missing(self.r, assets, get_file=registry(rows[:2]))), set(names[2:]))
+        self.assertEqual(pypi_missing(self.r, assets, get_file=registry(rows)), {})
+        for bad in (rows[:1] + rows, [rows[0] | {"yanked": True}],
+                    [rows[0] | {"filename": "unexpected.whl"}],
+                    [rows[0] | {"url": "https://example.org/other"}],
+                    [rows[0] | {"digests": {"sha256": self.sha}}]):
+            with self.assertRaises(ValueError):
+                pypi_missing(self.r, assets, get_file=registry(bad))
+        with self.assertRaises(ValueError):
+            pypi_missing(self.r, assets, get_file=lambda url: registry(rows)(url) if "pypi.org/" in url else (200, b"wrong bytes"))
+        with self.assertRaises(ValueError):
+            python_distributions(self.r, {n: assets[n] for n in names[:-1]})
+
+    def test_pypi_requires_link_in_immutable_metadata(self):
+        from stable_release import verify_pypi_metadata
+        from io import BytesIO
+        from zipfile import ZipFile
+        v = self.v
+        metadata = f"Name: rawmocs\nVersion: {v}\n".encode()
+        link = b"Project-URL: Corresponding Source, https://github.com/PhysicsQoo/RaWMoCS/releases\n"
+        def payload(wheel_metadata):
+            raw = BytesIO()
+            with ZipFile(raw, "w") as z:
+                z.writestr(f"rawmocs-{v}.dist-info/METADATA", wheel_metadata)
+            return {f"rawmocs-{v}-cp312-cp312-{p}.whl": raw.getvalue() for p in PLATFORMS} | {f"rawmocs-{v}.tar.gz": b"fixture"}
+        with patch("stable_release.archive_files", return_value={"PKG-INFO": metadata + link}):
+            verify_pypi_metadata(self.r, payload(metadata + link))
+            for m in (metadata, metadata + link + link, metadata.replace(b"rawmocs", b"other") + link):
+                with self.assertRaises(ValueError):
+                    verify_pypi_metadata(self.r, payload(m))
+        with patch("stable_release.archive_files", return_value={"PKG-INFO": metadata}):
+            with self.assertRaises(ValueError):
+                verify_pypi_metadata(self.r, payload(metadata + link))
+
+    def test_pypi_stage_preserves_bytes_and_requires_public_source(self):
+        from stable_release import stage_pypi
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            output = root / "output"
+            stage = root / "stage"
+            stage.mkdir()
+            draft = {"draft": True}
+            f = f"rawmocs-{self.v}.tar.gz"
+            approved = {f: b"admitted bytes"}
+            with patch("stable_release.authorize_pypi", return_value=self.rev), \
+                 patch("stable_release.head", return_value=self.rev), \
+                 patch("stable_release.preflight", return_value="MATCH"), \
+                 patch("stable_release.releases",return_value=[draft]), \
+                 patch("stable_release.verify_release") as public, \
+                 patch("stable_release.verify_pypi_metadata"), \
+                 patch("stable_release.tempfile.mkdtemp",return_value=str(stage)), \
+                 patch("stable_release.pypi_missing",return_value=approved) as missing, \
+                 patch.dict("os.environ",{"GITHUB_OUTPUT":str(output)}):
+                with self.assertRaises(ValueError):
+                    stage_pypi(self.r,approved)
+                self.assertFalse(output.exists())
+                draft["draft"] = False
+                stage_pypi(self.r,approved)
+                public.assert_called_once()
+                self.assertEqual([p.name for p in stage.iterdir()],[f])
+                self.assertEqual((stage/f).read_bytes(),approved[f])
+                self.assertEqual(output.read_text(),"needed=true\ndirectory=stage\n")
+                missing.return_value = {}
+                stage_pypi(self.r,approved)
+                self.assertTrue(output.read_text().endswith("needed=false\n"))
+
+    def test_pypi_requires_explicit_channel_and_dispatch(self):
+        from stable_release import authorize_pypi
+        for bad in (False, "true", 1):
+            with self.assertRaises(ValueError):
+                validate_request(self.r | {"pypi": bad})
+        validate_request(self.r | {"pypi": True})
+        with patch("stable_release.authorize", return_value=self.rev):
+            with patch.dict("os.environ", {"GITHUB_EVENT_NAME": "push"}):
+                with self.assertRaises(ValueError):
+                    authorize_pypi(self.r | {"pypi": True})
+            with patch.dict("os.environ", {"GITHUB_EVENT_NAME": "workflow_dispatch"}):
+                with self.assertRaises(ValueError):
+                    authorize_pypi(self.r)
+                self.assertEqual(authorize_pypi(self.r | {"pypi": True}), self.rev)
+
+    def test_pypi_readback_waits_for_complete_set_and_preserves_conflicts(self):
+        from stable_release import verify_pypi
+        file = {f"rawmocs-{self.v}.tar.gz": b"admitted bytes"}
+        with patch("stable_release.authorize_pypi") as authorize, \
+             patch("stable_release.time.sleep") as sleep, \
+             patch("stable_release.pypi_missing", side_effect=(file, file, {})) as check:
+            verify_pypi(self.r, file)
+            authorize.assert_called_once_with(self.r)
+            self.assertEqual(check.call_count, 3)
+            self.assertEqual(sleep.call_count, 2)
+        with patch("stable_release.authorize_pypi"), patch("stable_release.time.sleep") as sleep, \
+             patch("stable_release.pypi_missing", return_value=file) as check:
+            with self.assertRaisesRegex(ValueError, "PyPI incomplete"):
+                verify_pypi(self.r, file)
+            self.assertEqual(check.call_count, 6)
+            self.assertEqual(sleep.call_count, 5)
+        with patch("stable_release.authorize_pypi"), patch("stable_release.time.sleep") as sleep, \
+             patch("stable_release.pypi_missing", side_effect=ValueError("PyPI file hash conflict")) as check:
+            with self.assertRaisesRegex(ValueError, "file hash conflict"):
+                verify_pypi(self.r, file)
+            check.assert_called_once()
+            sleep.assert_not_called()
+
     def test_registry_new_and_resume(self):
         rows=[self.base,{"vers":"0.4.0-rc.1","cksum":"c"*64,"yanked":False}]
         self.assertEqual(index_state(rows,self.v,self.sha),"READY")

@@ -91,6 +91,12 @@ fn run_cases(dir: &Path, cli: bool) {
             if large_general {
                 cmd.arg("--large-general");
             }
+            // Reuse the existing Prejoin subprocess and native result for the
+            // opt-in binary transport; other arms retain legacy output.
+            let binary_count = mode == SolverMode::Prejoin;
+            if binary_count {
+                cmd.arg("--binary-count");
+            }
             let output = cmd
                 .args(["--timeout-ms", "20000"])
                 .arg(&path)
@@ -104,6 +110,33 @@ fn run_cases(dir: &Path, cli: bool) {
                 assert!(stderr.contains(marker), "missing {marker}: {stderr}");
             }
             assert!(stderr.contains("RAWMOCS_COMPLETE"));
+            let binary_lines: Vec<_> = stderr
+                .lines()
+                .filter(|line| line.starts_with("RAWMOCS_BINARY "))
+                .collect();
+            if binary_count {
+                let expected_binary: Vec<_> = [
+                    ("real", file.real_mpfr().binary()),
+                    ("imag", file.imag_mpfr().binary()),
+                ]
+                .into_iter()
+                .map(|(component, value)| {
+                    format!(
+                        "RAWMOCS_BINARY component={component} significand={} exponent2={} bits={} negative_zero={}",
+                        value.significand, value.exponent2, value.precision_bits, value.negative_zero
+                    )
+                })
+                .collect();
+                assert_eq!(
+                    binary_lines,
+                    expected_binary
+                        .iter()
+                        .map(String::as_str)
+                        .collect::<Vec<_>>()
+                );
+            } else {
+                assert!(binary_lines.is_empty(), "unexpected binary records");
+            }
         }
     }
 
@@ -136,6 +169,21 @@ fn run_cases(dir: &Path, cli: bool) {
             solve_file(path.as_os_str(), options).unwrap_err().kind,
             kind
         );
+        // One existing malformed source is also checked through the CLI.
+        if cli && kind == FailureKind::InvalidInput {
+            let output = Command::new(env!("CARGO_BIN_EXE_rawmocs"))
+                .args(["--digits", "30", "--binary-count"])
+                .arg(&path)
+                .output()
+                .unwrap();
+            assert_eq!(output.status.code(), Some(2));
+            assert!(output.stdout.is_empty());
+            let stderr = String::from_utf8(output.stderr).unwrap();
+            assert!(stderr.contains("RAWMOCS_FAILURE kind=INVALID_INPUT:"));
+            assert!(!stderr.lines().any(|line| {
+                line.starts_with("RAWMOCS_BINARY ") || line.starts_with("RAWMOCS_COMPLETE ")
+            }));
+        }
     }
 }
 

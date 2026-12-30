@@ -63,5 +63,6 @@
       }
     },
     "review_sha256": "d13e98bcb71a92d5390ad69d48c95e938609f9f4a42de959dbbd2a5256c74efa"
-  }
+  },
+  "pypi": true
 }

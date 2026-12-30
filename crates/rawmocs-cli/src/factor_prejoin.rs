@@ -47,7 +47,7 @@ struct Cost {
 fn deadline(d: Control<'_>) -> Result<(), String> {
     d.check("prejoin deadline")
 }
-pub(crate) fn decimal(s: &str) -> Result<Rational, String> {
+fn decimal_parts(s: &str) -> Result<(bool, &str, &str, i32), String> {
     if s.len() > DECIMAL_TOKEN_MAX {
         return Err("exact decimal length".into());
     }
@@ -66,6 +66,15 @@ pub(crate) fn decimal(s: &str) -> Result<Rational, String> {
     if (w.is_empty() && f.is_empty()) || !w.bytes().chain(f.bytes()).all(|b| b.is_ascii_digit()) {
         return Err("decimal digits".into());
     }
+    Ok((neg, w, f, e))
+}
+
+pub(crate) fn validate_decimal(s: &str) -> Result<(), String> {
+    decimal_parts(s).map(|_| ())
+}
+
+pub(crate) fn decimal(s: &str) -> Result<Rational, String> {
+    let (neg, w, f, e) = decimal_parts(s)?;
     let mut n = Integer::from_str_radix(&format!("{w}{f}"), 10).map_err(|_| "decimal integer")?;
     if neg {
         n = -n;

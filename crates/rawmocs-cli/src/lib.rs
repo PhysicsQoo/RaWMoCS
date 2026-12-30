@@ -235,8 +235,8 @@ fn parse_emitted_control(
             }
             assigned[var - 1][side] = true;
             // Strict exact decimal grammar shared with the contraction kernel.
-            factor_prejoin::decimal(f[4])?;
-            factor_prejoin::decimal(f[5])?;
+            factor_prejoin::validate_decimal(f[4])?;
+            factor_prejoin::validate_decimal(f[5])?;
             let value = C::decimal(bits, f[4], f[5])?;
             if side == 0 {
                 weights[var - 1].positive = value;
@@ -367,8 +367,8 @@ fn parse_records<'a>(
             }
             assigned[var - 1][side] = true;
             // Strict exact decimal grammar shared with the contraction kernel.
-            factor_prejoin::decimal(f[4])?;
-            factor_prejoin::decimal(f[5])?;
+            factor_prejoin::validate_decimal(f[4])?;
+            factor_prejoin::validate_decimal(f[5])?;
             let value = C::decimal(bits, f[4], f[5])?;
             if side == 0 {
                 weights[var - 1].positive = value;
@@ -1280,10 +1280,36 @@ mod tests {
     #[test]
     fn source_phase_decimal_input_caps_fail_closed() {
         let at_cap = format!("0.{}", "1".repeat(510));
-        for value in [at_cap.as_str(), "1e4096", "-1e-4096"] {
+        for value in [
+            at_cap.as_str(),
+            "1e4096",
+            "-1e-4096",
+            "-0",
+            "+0.0",
+            ".125",
+            "1.",
+        ] {
+            assert!(factor_prejoin::validate_decimal(value).is_ok());
             let q = factor_prejoin::decimal(value).unwrap();
             assert!(q.numer().significant_bits() <= 16_384);
             assert!(q.denom().significant_bits() <= 16_384);
+        }
+        // MPFR consumes the original validated token, including signed zero.
+        for value in ["-0", "-0e-4096", "+0.0", ".125", "1."] {
+            let raw = format!("p cnf 1 1\nc t wmc\nc p weight 1 {value} 0 0\n1 0\n");
+            let expected = Float::with_val(100, Float::parse(value).unwrap());
+            let legacy = parse_emitted(&raw, 100).unwrap();
+            let streaming = parse_large(
+                std::io::Cursor::new(&raw),
+                100,
+                Instant::now() + Duration::from_secs(30),
+            )
+            .unwrap();
+            for source in [&legacy, &streaming] {
+                let actual = &source.weights[0].positive.re;
+                assert_eq!(*actual, expected);
+                assert_eq!(actual.is_sign_negative(), expected.is_sign_negative());
+            }
         }
         let too_long = format!("0.{}", "1".repeat(511));
         for value in [
@@ -1296,6 +1322,7 @@ mod tests {
         ] {
             let raw = format!("p cnf 1 1\nc t wmc\nc p weight 1 {value} 0 0\n1 0\n");
             assert!(factor_prejoin::decimal(value).is_err());
+            assert!(factor_prejoin::validate_decimal(value).is_err());
             assert!(parse_emitted(&raw, 100).is_err());
             assert!(parse_large(
                 std::io::Cursor::new(&raw),

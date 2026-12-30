@@ -1,0 +1,170 @@
+--- a/crates/rawmocs-cli/src/general.rs
++++ b/crates/rawmocs-cli/src/general.rs
+@@ -382,6 +382,8 @@
+         if let Some(key) = key {
+             let items = key_items(&key.scope, &key.clauses);
+             if cache_can_admit(self.cache.len(), self.cache_items, items) {
++                #[cfg(test)]
++                r35::save(self.p,&key.scope,&key.clauses,&out);
+                 self.cache_items += items;
+                 self.cache.insert(key, out.clone());
+             }
+@@ -395,6 +397,8 @@
+         stack: &mut Vec<Frame>,
+     ) -> Result<Step, String> {
+         self.check()?;
++        #[cfg(test)]
++        r35::entry()?;
+         let mut residual = normalize(clauses);
+         let query = KeyQuery {
+             scope: &scope,
+@@ -405,9 +409,12 @@
+             #[cfg(test)]
+             {
+                 self.cache_hits += 1;
++                r35::ordinary_hit();
+             }
+             return Ok(Step::Done(hit.clone()));
+         }
++        #[cfg(test)]
++        if let Some(hit)=r35::miss(self,&scope,&residual)? { return Ok(Step::Done(hit)); }
+         // Without eviction, both admission counters are monotone.
+         // An inadmissible key cannot become admissible during this frame.
+         let key = cache_can_admit(
+@@ -1147,3 +1154,136 @@
+         }
+     }
+ }
++
++#[cfg(test)]
++mod r35 {
++    use super::*;
++    use crate::parse_emitted;
++    use std::{cell::RefCell,time::Duration};
++    #[derive(Clone,Debug,PartialEq,Eq,Hash)]
++    struct Canonical { clauses:Vec<Clause>, weights:Vec<Vec<(String,i32,u32,bool)>> }
++    fn float_key(x:&rug::Float)->(String,i32,u32,bool){
++        let(m,e)=x.to_integer_exp().expect("finite");
++        (m.to_string(),e,x.prec(),x.is_sign_negative())
++    }
++    fn exact(a:&Outcome,b:&Outcome)->bool {
++        a.sat==b.sat && float_key(&a.count.re)==float_key(&b.count.re) && float_key(&a.count.im)==float_key(&b.count.im)
++    }
++    fn canonical(p:&Problem,scope:&[usize],clauses:&[Clause])->Option<(Canonical,usize)>{
++        if scope.len()>128 || key_items(scope,clauses)>4096{return None}
++        assert!(scope.windows(2).all(|w|w[0]<w[1]));
++        let clauses=clauses.iter().map(|c|c.iter().map(|&l|{
++            let rank=(scope.binary_search(&(l.unsigned_abs() as usize)).unwrap()+1) as i32;
++            if l<0 {-rank}else{rank}
++        }).collect()).collect::<Vec<Clause>>();
++        let weights=scope.iter().map(|&v|{
++            let w=&p.weights[v-1];
++            [&w.positive.re,&w.positive.im,&w.negative.re,&w.negative.im].iter().map(|x|float_key(x)).collect::<Vec<_>>()
++        }).collect::<Vec<_>>();
++        // Charge explicit canonical payload (not Rust allocation/RSS).
++        let payload=clauses.iter().map(|c|8+4*c.len()).sum::<usize>()+
++            weights.iter().flatten().map(|(m,_,_,_)|m.len()+9).sum::<usize>();
++        Some((Canonical{clauses,weights},payload))
++    }
++    #[derive(Default)]
++    struct Audit{
++        reuse:bool,entered:usize,miss:usize,eligible:usize,verified:usize,refused:usize,
++        shadow_entered:usize,key_bytes:usize,key_bytes_examined:usize,reg:HashMap<Canonical,(Vec<usize>,Outcome)>,
++        shadow:bool,shadow_count:usize,shadow_limit:usize,ordinary_hits:usize,
++    }
++    thread_local!{static ACTIVE:RefCell<Option<Audit>>=const{RefCell::new(None)};}
++    pub(super) fn entry()->Result<(),String>{
++        ACTIVE.with(|x|{
++            if let Some(a)=x.borrow_mut().as_mut(){
++                if a.shadow{
++                    if a.shadow_count>=a.shadow_limit{return Err("R35 SHADOW_CAP".into())}
++                    a.shadow_count+=1;
++                }else{
++                    if a.entered>=192{return Err("R35 PREFIX_CAP".into())}
++                    a.entered+=1;
++                }
++            }
++            Ok(())
++        })
++    }
++    pub(super) fn ordinary_hit(){ACTIVE.with(|x|{if let Some(a)=x.borrow_mut().as_mut(){if !a.shadow{a.ordinary_hits+=1}}})}
++    pub(super) fn save(p:&Problem,scope:&[usize],clauses:&[Clause],out:&Outcome){
++        ACTIVE.with(|x|{if let Some(a)=x.borrow_mut().as_mut(){
++            if !a.reuse||a.shadow{return}
++            if let Some((k,bytes))=canonical(p,scope,clauses){
++                a.key_bytes_examined+=bytes;
++                if a.reg.len()<192 && a.key_bytes+bytes<=1048576 && !a.reg.contains_key(&k) {
++                    a.key_bytes+=bytes;
++                    a.reg.insert(k,(scope.to_vec(),out.clone()));
++                }
++            }
++        }})
++    }
++    pub(super) fn miss(e:&Engine<'_>,scope:&[usize],clauses:&[Clause])->Result<Option<Outcome>,String>{
++        let hit=ACTIVE.with(|x|{
++            let mut s=x.borrow_mut();
++            let a=s.as_mut()?;
++            if a.shadow{return None}
++            a.miss+=1;
++            if !a.reuse{return None}
++            let(k,bytes)=canonical(e.p,scope,clauses)?;
++            a.eligible+=1; a.key_bytes_examined+=bytes;
++            let (_,out)=a.reg.get(&k).filter(|(old,_)|old.as_slice()!=scope)?;
++            if a.shadow_entered>=4096{a.refused+=1;return None}
++            a.shadow=true;a.shadow_count=0;a.shadow_limit=192.min(4096-a.shadow_entered);
++            Some(out.clone())
++        });
++        let Some(hit)=hit else{return Ok(None)};
++        // A fresh original counting engine: shadow mode turns off secondary lookup/save.
++        let mut fresh=Engine{
++            p:e.p,bits:e.bits,deadline:e.deadline,cache:HashMap::new(),cache_items:0,cache_hits:0,
++            large:e.large,frequency:vec![0;e.p.n+1],parent:vec![0;e.p.n+1],
++            separator:e.separator.as_ref().map(|_|Separator{parent:vec![0;e.p.n+1],size:vec![0;e.p.n+1],checks:0,overrides:0}),
++        };
++        let out=fresh.count(clauses.to_vec(),scope.to_vec(),&mut SolveDiagnostics::legacy());
++        ACTIVE.with(|x|{
++            let mut s=x.borrow_mut(); let a=s.as_mut().unwrap();
++            a.shadow=false; a.shadow_entered+=a.shadow_count;
++            match out{
++                Ok(out)=>{if !exact(&hit,&out){return Err("R35 EXACT_MISMATCH".into())}a.verified+=1;Ok(Some(hit))},
++                Err(code)=>{a.refused+=1;if code=="R35 SHADOW_CAP"{Ok(None)}else{Err(code)}}
++            }
++        })
++    }
++    fn run(raw:&str,name:&str,reuse:bool)->(Audit,Result<Outcome,String>){
++        let p=parse_emitted(raw,432).unwrap();
++        ACTIVE.with(|x|*x.borrow_mut()=Some(Audit{reuse,..Audit::default()}));
++        let out=solve_large(p,432,Instant::now()+Duration::from_secs(8));
++        let a=ACTIVE.with(|x|x.borrow_mut().take().unwrap());
++        println!("R35 {name} reuse={reuse} entered={} ordinary_hits={} misses={} eligible={} verified={} refused={} shadow_entries={} registry={} payload={} examined={} outcome={:?}",a.entered,a.ordinary_hits,a.miss,a.eligible,a.verified,a.refused,a.shadow_entered,a.reg.len(),a.key_bytes,a.key_bytes_examined,out.as_ref().map(|o|(o.sat,float_key(&o.count.re),float_key(&o.count.im))).map_err(|e|e.as_str()));
++        (a,out)
++    }
++    #[test]
++    fn actual_ordered_canonical_reuse(){
++        let controls=[
++            ("positive","p cnf 4 2\nc t wmc\n1 2 0\n3 4 0\n"),
++            ("complex","p cnf 4 2\nc t wmc\nc p weight 1 0.5 0.25 0\nc p weight 3 0.5 0.25 0\nc p weight -1 -0.5 -0.25 0\nc p weight -3 -0.5 -0.25 0\n1 2 0\n3 4 0\n"),
++            ("zero_sat","p cnf 4 2\nc t wmc\nc p weight 1 0 0 0\nc p weight 3 0 0 0\nc p weight -1 0 0 0\nc p weight -3 0 0 0\n1 2 0\n3 4 0\n"),
++        ];
++        for (name,raw) in controls{
++            let (a,base)=run(raw,name,false);let(b,cand)=run(raw,name,true);
++            let base=base.unwrap();let cand=cand.unwrap();assert!(exact(&base,&cand));
++            assert!(cand.sat && b.verified>0 && b.entered<a.entered);
++            if name=="zero_sat"{assert!(cand.count.re.is_zero() && cand.count.im.is_zero())}
++        }
++        for raw in ["p cnf 4 2\nc t wmc\nc p weight 1 0 0 0\nc p weight 3 -0 0 0\n1 2 0\n3 4 0\n",
++            "p cnf 4 2\nc t wmc\nc p weight 3 2 0 0\n1 2 0\n3 4 0\n"]{
++            let p=parse_emitted(raw,432).unwrap();
++            assert_ne!(canonical(&p,&[1,2],&[vec![1,2]]),canonical(&p,&[3,4],&[vec![3,4]]));
++            let(_,a)=run(raw,"unequal",false);let(_,b)=run(raw,"unequal",true);assert!(exact(&a.unwrap(),&b.unwrap()));
++        }
++        let dir=std::env::var("R35_INPUT").unwrap();
++        for name in ["grover6","qnn8","qpe22"]{
++            let raw=std::fs::read_to_string(format!("{dir}/{name}.cnf")).unwrap();
++            let(a,base)=run(&raw,name,false);let(b,cand)=run(&raw,name,true);
++            for out in [&base,&cand]{if let Err(e)=out{assert!(e=="R35 PREFIX_CAP"||e=="general deadline","{e}")}}
++            if let(Ok(base),Ok(cand))=(base,cand){assert!(exact(&base,&cand))}
++            assert!(a.entered<=192 && b.entered<=192 && b.shadow_entered<=4096 && b.key_bytes<=1048576);
++        }
++    }
++}

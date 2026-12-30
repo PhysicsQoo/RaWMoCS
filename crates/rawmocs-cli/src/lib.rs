@@ -1452,7 +1452,11 @@ mod tests {
                 reached: reached_tx,
                 resume: resume_rx,
             });
-            let options = SolveOptions { mode, timeout_ms, ..SolveOptions::default() };
+            let options = SolveOptions {
+                mode,
+                timeout_ms,
+                ..SolveOptions::default()
+            };
             let result = std::thread::scope(|scope| {
                 let worker = scope.spawn(|| solve_text_cancellable(raw, options, &token));
                 reached_rx.recv_timeout(Duration::from_secs(10)).unwrap();
@@ -1467,12 +1471,35 @@ mod tests {
             assert!(token.checkpoint_probe.lock().unwrap().is_none());
             let valid = solve_text(raw, options).unwrap();
             assert!(valid.sat);
-            assert_eq!(valid.real_mpfr().binary().precision_bits, valid.precision.bits());
-            assert_eq!(valid.imag_mpfr().binary().precision_bits, valid.precision.bits());
-            assert_eq!(Float::parse(&valid.real).map(|x| Float::with_val(valid.precision.bits(), x)).unwrap(), Float::with_val(valid.precision.bits(), 0.5));
-            assert_eq!(Float::parse(&valid.imag).map(|x| Float::with_val(valid.precision.bits(), x)).unwrap(), Float::with_val(valid.precision.bits(), -0.25));
+            assert_eq!(
+                valid.real_mpfr().binary().precision_bits,
+                valid.precision.bits()
+            );
+            assert_eq!(
+                valid.imag_mpfr().binary().precision_bits,
+                valid.precision.bits()
+            );
+            assert_eq!(
+                Float::parse(&valid.real)
+                    .map(|x| Float::with_val(valid.precision.bits(), x))
+                    .unwrap(),
+                Float::with_val(valid.precision.bits(), 0.5)
+            );
+            assert_eq!(
+                Float::parse(&valid.imag)
+                    .map(|x| Float::with_val(valid.precision.bits(), x))
+                    .unwrap(),
+                Float::with_val(valid.precision.bits(), -0.25)
+            );
         }
-        let invalid = solve_text(raw, SolveOptions { mode: SolverMode::Reference, timeout_ms: Some(1000), ..SolveOptions::default() });
+        let invalid = solve_text(
+            raw,
+            SolveOptions {
+                mode: SolverMode::Reference,
+                timeout_ms: Some(1000),
+                ..SolveOptions::default()
+            },
+        );
         assert_eq!(invalid.unwrap_err().kind, FailureKind::InvalidInput);
     }
 

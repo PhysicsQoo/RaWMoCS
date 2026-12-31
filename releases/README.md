@@ -1,5 +1,54 @@
 # Stable release automation
 
+## First-party QuPRS solver co-development
+
+RaWMoCS is QuPRS's first-party weighted model-counting solver. Prioritize
+QuPRS's real workload requirements, exact complex counting, public solver
+status/failure/deadline/cancellation semantics, data transfer, memory and
+end-to-end benefit. A standalone benchmark is supporting evidence, not a
+substitute for QuPRS integration.
+
+Before a stable RaWMoCS release, bind the prospective solver commit and
+latest QuPRS dev commit, reuse the existing Embedded API, targeted Rust/Python
+and browser integration checks applicable to the change, and record the
+actual paired evidence. A candidate is not a released registry package:
+use the explicit candidate source or reviewed artifacts in isolation.
+Treat incompatibilities as shared first-party engineering defects.
+Coordinate paired PRs in both repositories when API, FFI, data contracts or
+solver boundaries need adjustment; preserve public compatibility and
+fallback/error semantics. Do not release an incompatible candidate or
+make permanent use of an old dependency the fix.
+
+For the Rust consumer, reuse `scripts/stage_single_rust_crate.py` to stage
+the exact candidate crate in temporary storage and use a separate QuPRS
+checkout at the verified dev SHA. In that isolated checkout only, bind the
+optional native dependency to the candidate package version and use Cargo's
+`[patch.crates-io]` path override to the staged crate, then resolve the
+temporary lock and run the existing `rawmocs_native` integration test with
+`QUPRS_SOLVER_PROVISION=external`. Compare representative solver-inclusive
+cases against GPMC under the existing contract. Record candidate and QuPRS
+SHAs, both locks and result; do not commit the local path override or
+pretend the candidate has been published. Perform applicable Python/WASM
+consumer checks with the same-revision candidate artifacts, using the
+existing admission machinery. Historical pinned research corpora remain
+fixed for reproducibility; this current-dev check is separate.
+
+After a verified formal stable release, immediately advance the QuPRS dev
+unified release pin using its existing `scripts/web/rawmocs-release.py`
+admission path (Rust crate and locks, Python adapter, official WASM/assets).
+Do not wait for the next QuPRS release milestone. Evaluate mature memory,
+algebraic and solver improvements against representative QuPRS end-to-end
+inputs, accounting for encoder/RR, selection, transfer, solver and fallback
+cost; retain GPMC as independent correctness/performance comparison and
+Ganak as optional. Reuse existing CI, CodSpeed and admission evidence when
+its exact source/lock/environment scope remains valid; do not create
+redundant matrices or a second permanent release gate.
+
+Maintain independent repositories, Cargo workspaces, packages and release
+cadences. Version numbers need not match. The existing exact-artifact
+distribution, signature, source/redistribution and publication authorizations
+remain in force; this policy is not automatic release approval.
+
 After changing package versions and their exact path dependency requirements,
 run `python scripts/verify_stable_version_scope.py --sync-local-locks` (add
 `--offline` when the required Cargo cache is available) and review the four

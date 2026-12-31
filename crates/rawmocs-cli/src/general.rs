@@ -347,12 +347,21 @@ fn components_with_parent(
             parent[b] = a;
         }
     }
-    let mut groups: BTreeMap<usize, (Vec<usize>, Vec<Clause>)> = BTreeMap::new();
-    for &v in scope {
-        groups.entry(root(parent, v)).or_default().0.push(v);
-    }
-    if groups.len() <= 1 {
+    // The connected case needs no allocated groups. Roots are stable after
+    // the union pass, so all variables before the first differing root share
+    // the representative of the first scope variable.
+    let Some((&first, rest)) = scope.split_first() else {
         return Vec::new();
+    };
+    let representative = root(parent, first);
+    let Some(split) = rest.iter().position(|&v| root(parent, v) != representative) else {
+        return Vec::new();
+    };
+    let (prefix, remainder) = scope.split_at(split + 1);
+    let mut groups: BTreeMap<usize, (Vec<usize>, Vec<Clause>)> = BTreeMap::new();
+    groups.entry(representative).or_default().0.extend_from_slice(prefix);
+    for &v in remainder {
+        groups.entry(root(parent, v)).or_default().0.push(v);
     }
     // Consume the residual only when a split is known to exist. Keep the
     // original representatives, component order and per-component clause order.

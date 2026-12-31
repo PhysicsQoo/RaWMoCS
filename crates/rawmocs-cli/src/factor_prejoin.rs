@@ -1258,12 +1258,13 @@ fn binary_branch(scratch: &mut Scratch, out: &mut C, a: &Cell<C>, b: &Cell<C>) -
 // Reuse only dead table entries, at the same precision. Support remains
 // Option<C>; a numeric zero must never become an absent entry.
 fn recycle_copy(pool: &mut Vec<C>, x: &C) -> C {
-    if let Some(mut y) = pool.pop() {
-        y.re.assign(&x.re);
-        y.im.assign(&x.im);
-        y
-    } else {
-        x.clone()
+    match pool.pop() {
+        Some(mut y) => {
+            y.re.assign(&x.re);
+            y.im.assign(&x.im);
+            y
+        }
+        None => x.clone(),
     }
 }
 // Research-only delayed contraction, one non-adjacent binary E->E per leaf.

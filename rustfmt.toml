@@ -1,0 +1,2 @@
+# Keep formatting churn separate from the semantic edition migration.
+style_edition = "2021"

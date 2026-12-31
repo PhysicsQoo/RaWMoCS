@@ -2,7 +2,7 @@
 [package]
 name = "rawmocs-benchmarks"
 version = "0.0.0"
-edition = "2021"
+edition = "2024"
 license = "MIT"
 publish = false
 

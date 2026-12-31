@@ -165,6 +165,37 @@ route is a new default. See the candidate's review and CI evidence in
 [PR #142](https://github.com/PhysicsQoo/RaWMoCS/pull/142).
 See the [v0.2.0 release notes](releases/v0.2.0.md) for the admitted scope.
 
+### Experimental deferred E→E memory opt-in (native CLI)
+
+The v0.5.3 source includes a default-off path for deferred non-adjacent
+elimination. To try it with the locked, default-feature native CLI on the
+validated Linux x86-64 target, set the research option for one invocation:
+
+```sh
+RAWMOCS_RESEARCH_DIRECT_BINARY=1 RAWMOCS_RESEARCH_DEFERRED_EE=1 \
+  rawmocs --digits 130 --solver prejoin --timeout-ms 30000 --binary-count input.cnf
+```
+
+For the ordinary direct-binary comparison arm, make sure
+`RAWMOCS_RESEARCH_DEFERRED_EE` is unset or set to `0`; keep the input,
+precision and resource limits unchanged. This is not a separate Cargo feature
+or CLI argument. The M1/M2 reuse features disable this path because they
+enable `m1-last-use-reuse`.
+
+The selector is conditional on the existing Prejoin plan, eligible owner
+lifetimes, binary operations and the resource guard. A `DEFERRED_EE` record
+on stderr reports a completed deferred pair. If no pair is selected in an
+accepted Prejoin plan, the existing contraction path runs normally. This is
+not a count failure. Explicit Prejoin admission rejection, timeout and result
+semantics are unchanged.
+
+The research option is scoped to the native CLI. It is not a supported
+option of the typed Rust API, native Python wheel, QuPRS adapter configuration,
+or WASM. Research measurements are limited to selected Linux x86-64 cases at
+432 working bits; they do not certify arbitrary inputs or working precision,
+guarantee speedups, or impose a hard process memory bound. The default remains
+unchanged. Use external resource supervision, as for ordinary CLI execution.
+
 ### Explicit large General mode
 
 The CLI supports bounded streaming admission when explicitly selecting

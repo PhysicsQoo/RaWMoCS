@@ -1,0 +1,8 @@
+{
+  "status": "APPROVED_FOR_REDISTRIBUTION",
+  "version": "0.5.3",
+  "revision": "8a84de980aca90a5de7c0001371c44e17e8c861e",
+  "candidate_digest": "sha256:e80c4dc3768df4057c0be34f3cb8c51537f5f6534b68848401573ab2bf4b6c3a",
+  "review_reference": "Maintainer explicit redistribution-only approval in release conversation on 2026-12-30 16:23:05 Asia/Taipei; revision 8a84de980aca90a5de7c0001371c44e17e8c861e, admission run 52698111718, wheel distribution manifest SHA256 19df6cf4efcee3caecfc0cbaaa98e2bf0e9390cb42213f7e2ee2ccadbf6be92a, WASM artifact 18219392818 ZIP sha256:e80c4dc3768df4057c0be34f3cb8c51537f5f6534b68848401573ab2bf4b6c3a. Scope: exact native wheel/corresponding-source/license/relink evidence and WASM binary/corresponding source. No main merge, tag, publication or PyPI approval.",
+  "scope": "binary-corresponding-source-licenses"
+}

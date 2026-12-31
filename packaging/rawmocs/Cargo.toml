@@ -1,6 +1,6 @@
 [package]
 name = "rawmocs"
-version = "0.5.3"
+version = "0.5.4"
 edition = "2024"
 license = "MIT"
 description = "Native full signed-complex weighted model counting"

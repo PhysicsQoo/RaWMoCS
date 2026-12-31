@@ -11,6 +11,31 @@ The numerical count and Boolean satisfiability are separate; a satisfiable
 formula can have zero weighted count. All variables have independently defined
 positive and negative literal weights.
 
+## Native Python package
+
+RaWMoCS is available on [PyPI](https://pypi.org/project/rawmocs/). Published
+v0.5.3 wheels support CPython 3.12 on manylinux 2.28+ (x86-64 and AArch64)
+and macOS (x86-64 and arm64). To install a prebuilt wheel:
+
+```sh
+python3.12 -m pip install --only-binary=:all: rawmocs
+```
+
+```python
+from rawmocs import solve
+
+cnf = "p cnf 1 0\nc t wmc\nc p weight 1 -1 0 0\n"
+result = solve(cnf)
+real, imag = result.as_decimal()
+assert result.sat and real == 0 and imag == 0  # SAT with zero count
+```
+
+The native extension uses the shared Rust MPFR solver without a subprocess.
+Its numbers are rounded MPFR values, not certified exact mathematical counts.
+See the [Python API](docs/python-api.md) for precision, binary export, errors
+and cancellation. The [release assets](https://github.com/PhysicsQoo/RaWMoCS/releases)
+provide matching wheel corresponding source, build recipes and license notices.
+
 ## QuPRS weighted CNF executable
 
 RaWMoCS provides an opt-in signed-complex full WMC executable

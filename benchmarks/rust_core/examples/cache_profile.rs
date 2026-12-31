@@ -402,14 +402,13 @@ fn repeated_worker(gadgets: usize, policy: &str, trial: usize) -> Result<(), Str
         ));
     }
     let s = &result.stats;
-    if let Some(b) = budget {
-        if s.cache_scope_items > b.scope_items
+    if let Some(b) = budget
+        && (s.cache_scope_items > b.scope_items
             || s.cache_clause_items > b.clause_items
             || s.cache_literal_items > b.literal_items
-            || s.cache_value_bits > b.value_bits
-        {
-            return Err("retained payload exceeded admission quota".into());
-        }
+            || s.cache_value_bits > b.value_bits)
+    {
+        return Err("retained payload exceeded admission quota".into());
     }
     match policy {
         "off" if s.cache_hits != 0 || s.cache_entries != 0 || s.cache_payload_rejections != 0 => {

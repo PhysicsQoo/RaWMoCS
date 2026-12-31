@@ -539,21 +539,7 @@ fn solve_until(
     };
     match planned {
         Ok(a) => Ok((a, "prejoin")),
-        Err(reason)
-            if auto
-                && matches!(
-                    reason.as_str(),
-                    "source clause cap"
-                        | "clause width cap"
-                        | "initial cells cap"
-                        | "exact local bit cap"
-                        | "local budget"
-                        | "residual variable cap"
-                        | "no bounded prejoin plan"
-                        | "plan mask cap"
-                        | "prejoin planning budget"
-                ) =>
-        {
+        Err(reason) if auto && is_prejoin_rejection(&reason) => {
             if diagnostics.legacy_stderr {
                 eprintln!("RAWMOCS_FALLBACK reason={reason}");
             }
@@ -576,6 +562,23 @@ fn solve_until(
         Err(reason) => Err(reason),
     }
 }
+// Only recognized Prejoin admission rejections permit Auto fallback.
+// Keep this exact allowlist shared with public failure classification.
+fn is_prejoin_rejection(reason: &str) -> bool {
+    matches!(
+        reason,
+        "source clause cap"
+            | "clause width cap"
+            | "initial cells cap"
+            | "exact local bit cap"
+            | "local budget"
+            | "residual variable cap"
+            | "no bounded prejoin plan"
+            | "plan mask cap"
+            | "prejoin planning budget"
+    )
+}
+
 fn failure(reason: &str) -> FailureKind {
     match reason {
         "solver cancelled" => FailureKind::Cancelled,
@@ -588,15 +591,7 @@ fn failure(reason: &str) -> FailureKind {
         | "oversize CNF"
         | "general frame allocation" => FailureKind::ResourceLimit,
         "unsupported input semantics" => FailureKind::UnsupportedInput,
-        "source clause cap"
-        | "clause width cap"
-        | "initial cells cap"
-        | "exact local bit cap"
-        | "local budget"
-        | "residual variable cap"
-        | "no bounded prejoin plan"
-        | "plan mask cap"
-        | "prejoin planning budget" => FailureKind::RouteRejected,
+        reason if is_prejoin_rejection(reason) => FailureKind::RouteRejected,
         _ => FailureKind::InternalError,
     }
 }
@@ -1708,6 +1703,41 @@ mod tests {
                 assert_eq!(a.count.re, b.count.re);
                 assert_eq!(a.count.im, b.count.im);
             }
+        }
+    }
+
+    #[test]
+    fn prejoin_rejection_allowlist_is_shared_and_fail_closed() {
+        for reason in [
+            "source clause cap",
+            "clause width cap",
+            "initial cells cap",
+            "exact local bit cap",
+            "local budget",
+            "residual variable cap",
+            "no bounded prejoin plan",
+            "plan mask cap",
+            "prejoin planning budget",
+        ] {
+            assert!(is_prejoin_rejection(reason));
+            assert_eq!(failure(reason), FailureKind::RouteRejected);
+        }
+        for (reason, kind) in [
+            ("prejoin deadline", FailureKind::Timeout),
+            ("general deadline", FailureKind::Timeout),
+            ("solver deadline", FailureKind::Timeout),
+            ("source deadline", FailureKind::Timeout),
+            ("solver cancelled", FailureKind::Cancelled),
+            ("source bytes cap", FailureKind::ResourceLimit),
+            ("general frame allocation", FailureKind::ResourceLimit),
+            ("unsupported input semantics", FailureKind::UnsupportedInput),
+            ("execution cap", FailureKind::InternalError),
+            ("deferred owner leak", FailureKind::InternalError),
+            ("nonfinite prejoin", FailureKind::InternalError),
+            ("unknown future rejection", FailureKind::InternalError),
+        ] {
+            assert!(!is_prejoin_rejection(reason));
+            assert_eq!(failure(reason), kind);
         }
     }
 

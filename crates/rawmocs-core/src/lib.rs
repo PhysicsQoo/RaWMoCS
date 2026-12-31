@@ -678,98 +678,96 @@ impl Engine<'_> {
         outcome: Outcome,
         #[cfg(feature = "cache-admission-research")] start_nodes: u64,
     ) -> Outcome {
-        if let Some(key) = key {
-            if self.cache.len() < self.cache_budget {
-                #[cfg(feature = "cache-admission-research")]
-                if key.clauses.len() < self.min_cache_clauses {
-                    self.stats.cache_min_clause_rejections =
-                        self.stats.cache_min_clause_rejections.saturating_add(1);
+        if let Some(key) = key
+            && self.cache.len() < self.cache_budget
+        {
+            #[cfg(feature = "cache-admission-research")]
+            if key.clauses.len() < self.min_cache_clauses {
+                self.stats.cache_min_clause_rejections =
+                    self.stats.cache_min_clause_rejections.saturating_add(1);
+                return outcome;
+            }
+            #[cfg(feature = "cache-cost-profile")]
+            let admission_start = Instant::now();
+            // These count stored logical payloads, NOT total allocated
+            // memory or a bound on the process RSS.
+            let scope = key.scope.len();
+            let clauses = key.clauses.len();
+            let literals = key
+                .clauses
+                .iter()
+                .fold(0usize, |sum, clause| sum.saturating_add(clause.len()));
+            let bits = gaussian_value_bits(&outcome.count);
+            #[cfg(feature = "cache-admission-research")]
+            if let Some(ratio) = self.work_proxy_ratio {
+                // These are observed first-solve node visits, not
+                // predicted future hits or machine-level CPU cycles.
+                let observed_nodes = self.stats.nodes.saturating_sub(start_nodes);
+                let value_words = bits.saturating_add(63) / 64;
+                let key_units = (scope as u64)
+                    .saturating_add(clauses as u64)
+                    .saturating_add(literals as u64)
+                    .saturating_add(value_words);
+                let admissible = observed_nodes > 1
+                    && observed_nodes.saturating_mul(8) >= key_units.saturating_mul(ratio);
+                if !admissible {
+                    self.stats.cache_work_proxy_rejections =
+                        self.stats.cache_work_proxy_rejections.saturating_add(1);
                     return outcome;
                 }
-                #[cfg(feature = "cache-cost-profile")]
-                let admission_start = Instant::now();
-                // These count stored logical payloads, NOT total allocated
-                // memory or a bound on the process RSS.
-                let scope = key.scope.len();
-                let clauses = key.clauses.len();
-                let literals = key
-                    .clauses
-                    .iter()
-                    .fold(0usize, |sum, clause| sum.saturating_add(clause.len()));
-                let bits = gaussian_value_bits(&outcome.count);
-                #[cfg(feature = "cache-admission-research")]
-                if let Some(ratio) = self.work_proxy_ratio {
-                    // These are observed first-solve node visits, not
-                    // predicted future hits or machine-level CPU cycles.
-                    let observed_nodes = self.stats.nodes.saturating_sub(start_nodes);
-                    let value_words = bits.saturating_add(63) / 64;
-                    let key_units = (scope as u64)
-                        .saturating_add(clauses as u64)
-                        .saturating_add(literals as u64)
-                        .saturating_add(value_words);
-                    let admissible = observed_nodes > 1
-                        && observed_nodes.saturating_mul(8) >= key_units.saturating_mul(ratio);
-                    if !admissible {
-                        self.stats.cache_work_proxy_rejections =
-                            self.stats.cache_work_proxy_rejections.saturating_add(1);
-                        return outcome;
-                    }
-                }
-                if let Some(budget) = self.cache_payload_budget {
-                    let allowed = self
-                        .stats
-                        .cache_scope_items
-                        .checked_add(scope)
-                        .is_some_and(|n| n <= budget.scope_items)
-                        && self
-                            .stats
-                            .cache_clause_items
-                            .checked_add(clauses)
-                            .is_some_and(|n| n <= budget.clause_items)
-                        && self
-                            .stats
-                            .cache_literal_items
-                            .checked_add(literals)
-                            .is_some_and(|n| n <= budget.literal_items)
-                        && self
-                            .stats
-                            .cache_value_bits
-                            .checked_add(bits)
-                            .is_some_and(|n| n <= budget.value_bits);
-                    if !allowed {
-                        #[cfg(feature = "cache-cost-profile")]
-                        {
-                            self.stats.cache_cost.admission_calls += 1;
-                            self.stats.cache_cost.admission_ns +=
-                                admission_start.elapsed().as_nanos();
-                        }
-                        self.stats.cache_payload_rejections =
-                            self.stats.cache_payload_rejections.saturating_add(1);
-                        return outcome;
-                    }
-                }
-                #[cfg(feature = "cache-cost-profile")]
-                {
-                    self.stats.cache_cost.admission_calls += 1;
-                    self.stats.cache_cost.admission_ns += admission_start.elapsed().as_nanos();
-                }
-                #[cfg(feature = "cache-cost-profile")]
-                let insert_start = Instant::now();
-                self.cache.insert(key, outcome.clone());
-                #[cfg(feature = "cache-cost-profile")]
-                {
-                    self.stats.cache_cost.insert_calls += 1;
-                    self.stats.cache_cost.insert_ns += insert_start.elapsed().as_nanos();
-                }
-                self.stats.cache_entries = self.cache.len();
-                self.stats.cache_scope_items = self.stats.cache_scope_items.saturating_add(scope);
-                self.stats.cache_clause_items =
-                    self.stats.cache_clause_items.saturating_add(clauses);
-                self.stats.cache_literal_items =
-                    self.stats.cache_literal_items.saturating_add(literals);
-                self.stats.cache_value_bits = self.stats.cache_value_bits.saturating_add(bits);
-                self.stats.max_cached_value_bits = self.stats.max_cached_value_bits.max(bits);
             }
+            if let Some(budget) = self.cache_payload_budget {
+                let allowed = self
+                    .stats
+                    .cache_scope_items
+                    .checked_add(scope)
+                    .is_some_and(|n| n <= budget.scope_items)
+                    && self
+                        .stats
+                        .cache_clause_items
+                        .checked_add(clauses)
+                        .is_some_and(|n| n <= budget.clause_items)
+                    && self
+                        .stats
+                        .cache_literal_items
+                        .checked_add(literals)
+                        .is_some_and(|n| n <= budget.literal_items)
+                    && self
+                        .stats
+                        .cache_value_bits
+                        .checked_add(bits)
+                        .is_some_and(|n| n <= budget.value_bits);
+                if !allowed {
+                    #[cfg(feature = "cache-cost-profile")]
+                    {
+                        self.stats.cache_cost.admission_calls += 1;
+                        self.stats.cache_cost.admission_ns += admission_start.elapsed().as_nanos();
+                    }
+                    self.stats.cache_payload_rejections =
+                        self.stats.cache_payload_rejections.saturating_add(1);
+                    return outcome;
+                }
+            }
+            #[cfg(feature = "cache-cost-profile")]
+            {
+                self.stats.cache_cost.admission_calls += 1;
+                self.stats.cache_cost.admission_ns += admission_start.elapsed().as_nanos();
+            }
+            #[cfg(feature = "cache-cost-profile")]
+            let insert_start = Instant::now();
+            self.cache.insert(key, outcome.clone());
+            #[cfg(feature = "cache-cost-profile")]
+            {
+                self.stats.cache_cost.insert_calls += 1;
+                self.stats.cache_cost.insert_ns += insert_start.elapsed().as_nanos();
+            }
+            self.stats.cache_entries = self.cache.len();
+            self.stats.cache_scope_items = self.stats.cache_scope_items.saturating_add(scope);
+            self.stats.cache_clause_items = self.stats.cache_clause_items.saturating_add(clauses);
+            self.stats.cache_literal_items =
+                self.stats.cache_literal_items.saturating_add(literals);
+            self.stats.cache_value_bits = self.stats.cache_value_bits.saturating_add(bits);
+            self.stats.max_cached_value_bits = self.stats.max_cached_value_bits.max(bits);
         }
         outcome
     }

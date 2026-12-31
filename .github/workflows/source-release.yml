@@ -82,6 +82,8 @@ jobs:
         run: python3 scripts/stable_release.py validate
 
   stable-registry:
+    env:
+      RUSTUP_TOOLCHAIN: '1.100.1'
     name: Publish exact stable crate using OIDC
     needs: stable-validate
     if: needs.stable-validate.outputs.registry_state == 'READY' && ((github.event_name == 'workflow_dispatch' && inputs.registry_mode == 'stable-trusted') || (github.event_name == 'push' && contains(github.event.head_commit.message, '[publish-stable]')))

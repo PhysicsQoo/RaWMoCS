@@ -33,7 +33,7 @@ copy(cli/"src/lib.rs","src/lib.rs",native_root)
 copy(core/"src/lib.rs","src/reference_core.rs")
 for p in ("general.rs","factor_prejoin.rs","main.rs"):
     copy(cli/"src"/p,"src/"+p,lambda s:s.replace("rawmocs_mpfr::","rawmocs::"))
-for p in ("shared_core.rs","native_stdio.rs"):
+for p in ("shared_core.rs","native_stdio.rs","embedded_deferred_research.rs"):
     copy(cli/"tests"/p,"tests/"+p,lambda s:s.replace("rawmocs_mpfr::","rawmocs::"))
 copy(root/"LICENSE","LICENSE")
 copy(root/"packaging/rawmocs/Cargo.toml","Cargo.toml")

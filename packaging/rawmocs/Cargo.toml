@@ -25,6 +25,7 @@ harness = false
 
 [features]
 isolated-and-research = []
+embedded-deferred-research = []
 m1-last-use-reuse = []
 m1-peak-reuse = ["m1-last-use-reuse"]
 m2-buffer-reuse = ["m1-last-use-reuse"]

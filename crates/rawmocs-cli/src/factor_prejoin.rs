@@ -47,6 +47,32 @@ struct Cost {
 fn deadline(d: Control<'_>) -> Result<(), String> {
     d.check("prejoin deadline")
 }
+#[cfg(feature = "embedded-deferred-research")]
+fn check_deferred_detach(d: Control<'_>) -> Result<(), String> {
+    deadline(d)
+}
+#[cfg(all(test, feature = "embedded-deferred-research"))]
+#[test]
+fn embedded_deferred_detach_deadline_taxonomy() {
+    let expired = Control {
+        deadline: Instant::now(),
+        token: None,
+    };
+    let reason = check_deferred_detach(expired).unwrap_err();
+    assert_eq!(
+        crate::SolveFailure::from_reason(reason.clone()).kind,
+        crate::FailureKind::Timeout
+    );
+    assert!(!crate::is_prejoin_rejection(&reason));
+    let token = crate::CancellationToken::new();
+    token.cancel();
+    let cancelled = Control {
+        deadline: Instant::now(),
+        token: Some(&token),
+    };
+    let error = crate::SolveFailure::from_reason(check_deferred_detach(cancelled).unwrap_err());
+    assert_eq!(error.kind, crate::FailureKind::Cancelled);
+}
 fn decimal_parts(s: &str) -> Result<(bool, &str, &str, i32), String> {
     if s.len() > DECIMAL_TOKEN_MAX {
         return Err("exact decimal length".into());
@@ -1481,7 +1507,12 @@ fn execute_diagnostic(
 ) -> Result<Cell<C>, String> {
     // Admission candidate: exercise the measured direct kernel by default.
     // Keep an explicit same-binary reference arm until the science gate passes.
-    if std::env::var("RAWMOCS_RESEARCH_DIRECT_BINARY").as_deref() != Ok("0") {
+    #[cfg(not(feature = "embedded-deferred-research"))]
+    let direct = std::env::var("RAWMOCS_RESEARCH_DIRECT_BINARY").as_deref() != Ok("0");
+    #[cfg(feature = "embedded-deferred-research")]
+    let direct = diagnostics.explicit_deferred.is_some()
+        || std::env::var("RAWMOCS_RESEARCH_DIRECT_BINARY").as_deref() != Ok("0");
+    if direct {
         execute_impl_diagnostic::<true>(fs, scalar, p, bits, d, diagnostics)
     } else {
         execute_impl_diagnostic::<false>(fs, scalar, p, bits, d, diagnostics)
@@ -1538,8 +1569,20 @@ fn execute_impl_diagnostic<const BINARY: bool>(
     // producer), and leave default/legacy/M1/M2 behavior untouched.
     let pair = if BINARY
         && !cfg!(feature = "m1-last-use-reuse")
-        && diagnostics.legacy_stderr
-        && std::env::var("RAWMOCS_RESEARCH_DEFERRED_EE").as_deref() == Ok("1")
+        && {
+            #[cfg(not(feature = "embedded-deferred-research"))]
+            {
+                diagnostics.legacy_stderr
+                    && std::env::var("RAWMOCS_RESEARCH_DEFERRED_EE").as_deref() == Ok("1")
+            }
+            #[cfg(feature = "embedded-deferred-research")]
+            {
+                diagnostics.explicit_deferred.unwrap_or_else(|| {
+                    diagnostics.legacy_stderr
+                        && std::env::var("RAWMOCS_RESEARCH_DEFERRED_EE").as_deref() == Ok("1")
+                })
+            }
+        }
         && p.cost.peak.saturating_add(recycle_cap).saturating_add(4) <= LIVE
     {
         deferred_pair(p)
@@ -1571,6 +1614,10 @@ fn execute_impl_diagnostic<const BINARY: bool>(
                 binary_ops += 1;
                 binary_visits += 2 * size;
                 held = Some(bucket);
+                #[cfg(feature = "embedded-deferred-research")]
+                if diagnostics.explicit_deferred == Some(true) {
+                    check_deferred_detach(d)?;
+                }
                 continue;
             } else if step == ci {
                 let prod = &p.ops[pi];
@@ -1620,7 +1667,13 @@ fn execute_impl_diagnostic<const BINARY: bool>(
                         values,
                     },
                 );
-                eprintln!("DEFERRED_EE producer={} consumer={} gap={} virtual_slots={} retained={} evaluated={}",prod.dst,op.dst,ci-pi,virtual_size,retained,2*size);
+                if diagnostics.legacy_stderr {
+                    eprintln!("DEFERRED_EE producer={} consumer={} gap={} virtual_slots={} retained={} evaluated={}",prod.dst,op.dst,ci-pi,virtual_size,retained,2*size);
+                }
+                #[cfg(feature = "embedded-deferred-research")]
+                if diagnostics.explicit_deferred == Some(true) {
+                    diagnostics.completed_deferred += 1;
+                }
                 continue;
             }
         }

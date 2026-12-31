@@ -885,11 +885,21 @@ pub struct SolveDiagnostics {
     pub prejoin: Option<PrejoinStats>,
     pub binary: Option<BinaryStats>,
     legacy_stderr: bool,
+    #[cfg(feature = "embedded-deferred-research")]
+    explicit_deferred: Option<bool>,
+    #[cfg(feature = "embedded-deferred-research")]
+    completed_deferred: usize,
     #[cfg(feature = "m1-peak-reuse")]
     oneshot_cli_peak_reuse: bool,
 }
 
 impl SolveDiagnostics {
+    /// Number of completed deferred producer/consumer contractions in this
+    /// call. Zero includes unsupported plans; never a proof of speed or RSS.
+    #[cfg(feature = "embedded-deferred-research")]
+    pub fn deferred_reuse_hits(&self) -> usize {
+        self.completed_deferred
+    }
     fn one_shot_cli() -> Self {
         let diagnostics = Self::legacy();
         #[cfg(feature = "m1-peak-reuse")]
@@ -1004,6 +1014,29 @@ pub fn solve_text(raw: &str, options: SolveOptions) -> Result<SolveReport, Solve
         options.into(),
         SolveDiagnostics::default(),
         None,
+    )
+}
+
+/// Experimental, call-local deferred elimination selector for embedded
+/// memory input. Explicit arms use the direct binary kernel and preserve
+/// existing caps, mode, fallback, timeout, and optional cancellation.
+/// An unsupported plan (including M1 reuse enabled) may report zero hits.
+/// This is a research feature, not a stable default or a memory guarantee.
+#[cfg(feature = "embedded-deferred-research")]
+pub fn solve_text_deferred_research(
+    raw: &str,
+    options: SolveOptions,
+    enabled: bool,
+    token: Option<&CancellationToken>,
+) -> Result<SolveReport, SolveFailure> {
+    solve_source(
+        Source::Text(raw),
+        options.into(),
+        SolveDiagnostics {
+            explicit_deferred: Some(enabled),
+            ..SolveDiagnostics::default()
+        },
+        token,
     )
 }
 

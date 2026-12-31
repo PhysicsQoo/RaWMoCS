@@ -47,7 +47,7 @@ struct Cost {
 fn deadline(d: Control<'_>) -> Result<(), String> {
     d.check("prejoin deadline")
 }
-pub(crate) fn decimal(s: &str) -> Result<Rational, String> {
+fn decimal_parts(s: &str) -> Result<(bool, &str, &str, i32), String> {
     if s.len() > DECIMAL_TOKEN_MAX {
         return Err("exact decimal length".into());
     }
@@ -66,6 +66,15 @@ pub(crate) fn decimal(s: &str) -> Result<Rational, String> {
     if (w.is_empty() && f.is_empty()) || !w.bytes().chain(f.bytes()).all(|b| b.is_ascii_digit()) {
         return Err("decimal digits".into());
     }
+    Ok((neg, w, f, e))
+}
+
+pub(crate) fn validate_decimal(s: &str) -> Result<(), String> {
+    decimal_parts(s).map(|_| ())
+}
+
+pub(crate) fn decimal(s: &str) -> Result<Rational, String> {
+    let (neg, w, f, e) = decimal_parts(s)?;
     let mut n = Integer::from_str_radix(&format!("{w}{f}"), 10).map_err(|_| "decimal integer")?;
     if neg {
         n = -n;
@@ -1141,13 +1150,13 @@ fn choose(
                 let mut leaf: Option<Plan> = None;
                 for p in [Some(0), Some(4), None] {
                     for reverse in [true, false] {
-                        if let Some(x) = plan(&f, &ns, (p, reverse), retained, d)? {
-                            if leaf.as_ref().is_none_or(|b| {
+                        if let Some(x) = plan(&f, &ns, (p, reverse), retained, d)?
+                            && leaf.as_ref().is_none_or(|b| {
                                 (x.cost.work, x.cost.peak, x.cost.width)
                                     < (b.cost.work, b.cost.peak, b.cost.width)
-                            }) {
-                                leaf = Some(x);
-                            }
+                            })
+                        {
+                            leaf = Some(x);
                         }
                     }
                 }
@@ -1258,12 +1267,13 @@ fn binary_branch(scratch: &mut Scratch, out: &mut C, a: &Cell<C>, b: &Cell<C>) -
 // Reuse only dead table entries, at the same precision. Support remains
 // Option<C>; a numeric zero must never become an absent entry.
 fn recycle_copy(pool: &mut Vec<C>, x: &C) -> C {
-    if let Some(mut y) = pool.pop() {
-        y.re.assign(&x.re);
-        y.im.assign(&x.im);
-        y
-    } else {
-        x.clone()
+    match pool.pop() {
+        Some(mut y) => {
+            y.re.assign(&x.re);
+            y.im.assign(&x.im);
+            y
+        }
+        None => x.clone(),
     }
 }
 // Research-only delayed contraction, one non-adjacent binary E->E per leaf.
@@ -1319,10 +1329,10 @@ fn deferred_pair(p: &Plan) -> Option<(usize, usize)> {
             }
             Some((o.out.len(), i, j))
         })();
-        if let Some(t) = candidate {
-            if best.is_none_or(|b: (usize, usize, usize)| t.0 > b.0) {
-                best = Some(t)
-            }
+        if let Some(t) = candidate
+            && best.is_none_or(|b: (usize, usize, usize)| t.0 > b.0)
+        {
+            best = Some(t)
         }
         by.insert(o.dst, o);
     }

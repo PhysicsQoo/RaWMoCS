@@ -16,6 +16,8 @@ runs:
         python-version: '3.12'
     - name: Build and test native platform wheel
       shell: bash
+      env:
+        RUSTUP_TOOLCHAIN: '1.100.1'
       run: |
         set -euo pipefail
         python -m pip install maturin==1.8.3

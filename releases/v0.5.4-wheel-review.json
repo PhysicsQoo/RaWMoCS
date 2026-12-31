@@ -1,0 +1,18 @@
+{
+  "status": "APPROVED_FOR_REDISTRIBUTION",
+  "version": "0.5.4",
+  "revision": "bbc35fd828279ee163374960c8fbac7bd9a8744f",
+  "scope": "native-wheel-corresponding-source-licenses-relink",
+  "review_reference": "Maintainer explicit redistribution-only approval in release conversation on 2026-12-31 16:51:36 Asia/Taipei; revision bbc35fd828279ee163374960c8fbac7bd9a8744f, admission run 52931435765, wheel distribution manifest SHA256 bb0758f11cb7b49fec5f59cb2e2418a1b228d14def66ed7335b0e41a0c70ea5c, WASM artifact 18316746103 ZIP sha256:d9189f2fb6ba455ee6ddf6a1186650326e23fac2bfc72a8374584fd37589ca6b. Scope: exact native wheel/corresponding-source/license/relink evidence and WASM binary/corresponding source. No main merge, tag, publication or PyPI approval.",
+  "assets": {
+    "wheel-distribution.json": "bb0758f11cb7b49fec5f59cb2e2418a1b228d14def66ed7335b0e41a0c70ea5c",
+    "rawmocs-0.5.4-cp312-cp312-manylinux_2_28_x86_64.whl": "dbecd829325d53e030f6a7094bd8b9528e682f6478e18cf6a1889bb1c271394a",
+    "rawmocs-0.5.4-manylinux_2_28_x86_64-wheel-source.tar.gz": "153d5a1027e30d2697f65763ab2fdcc74aa2e23c245999cd3b72125d83d22bfe",
+    "rawmocs-0.5.4-cp312-cp312-manylinux_2_28_aarch64.whl": "0dfc8dbdab45486afdb25140022f96493c274a2fd17536a398cc382791976591",
+    "rawmocs-0.5.4-manylinux_2_28_aarch64-wheel-source.tar.gz": "4c342d3743e68dbfa321f6e613c3c083e40829ae852d275f65aff0a8c9145bc0",
+    "rawmocs-0.5.4-cp312-cp312-macosx_11_0_arm64.whl": "9c3395683b8276798c493afd683bb2898c614451e5414d3795da2b417a407550",
+    "rawmocs-0.5.4-macosx_11_0_arm64-wheel-source.tar.gz": "725e5d89cfbdab37905ffeb89c16deb15a3e164d4edd5ccb795af28d3b56504d",
+    "rawmocs-0.5.4-cp312-cp312-macosx_10_12_x86_64.whl": "3a6f1817225c1f59a006cc0525c6c648180093b1d56d952d161114b07f14984e",
+    "rawmocs-0.5.4-macosx_10_12_x86_64-wheel-source.tar.gz": "9687276e5a9e9c8a11101f72e675444f3378afad070cd5256b78ffacabf94175"
+  }
+}

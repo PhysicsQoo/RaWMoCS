@@ -11,6 +11,31 @@ The numerical count and Boolean satisfiability are separate; a satisfiable
 formula can have zero weighted count. All variables have independently defined
 positive and negative literal weights.
 
+## Native Python package
+
+RaWMoCS is available on [PyPI](https://pypi.org/project/rawmocs/). Published
+v0.5.3 wheels support CPython 3.12 on manylinux 2.28+ (x86-64 and AArch64)
+and macOS (x86-64 and arm64). To install a prebuilt wheel:
+
+```sh
+python3.12 -m pip install --only-binary=:all: rawmocs
+```
+
+```python
+from rawmocs import solve
+
+cnf = "p cnf 1 0\nc t wmc\nc p weight 1 -1 0 0\n"
+result = solve(cnf)
+real, imag = result.as_decimal()
+assert result.sat and real == 0 and imag == 0  # SAT with zero count
+```
+
+The native extension uses the shared Rust MPFR solver without a subprocess.
+Its numbers are rounded MPFR values, not certified exact mathematical counts.
+See the [Python API](docs/python-api.md) for precision, binary export, errors
+and cancellation. The [release assets](https://github.com/PhysicsQoo/RaWMoCS/releases)
+provide matching wheel corresponding source, build recipes and license notices.
+
 ## QuPRS weighted CNF executable
 
 RaWMoCS provides an opt-in signed-complex full WMC executable
@@ -139,6 +164,37 @@ acceleration claim. Dense residuals may still reject the bounded plan
 route is a new default. See the candidate's review and CI evidence in
 [PR #142](https://github.com/PhysicsQoo/RaWMoCS/pull/142).
 See the [v0.2.0 release notes](releases/v0.2.0.md) for the admitted scope.
+
+### Experimental deferred E→E memory opt-in (native CLI)
+
+The v0.5.3 source includes a default-off path for deferred non-adjacent
+elimination. To try it with the locked, default-feature native CLI on the
+validated Linux x86-64 target, set the research option for one invocation:
+
+```sh
+RAWMOCS_RESEARCH_DIRECT_BINARY=1 RAWMOCS_RESEARCH_DEFERRED_EE=1 \
+  rawmocs --digits 130 --solver prejoin --timeout-ms 30000 --binary-count input.cnf
+```
+
+For the ordinary direct-binary comparison arm, make sure
+`RAWMOCS_RESEARCH_DEFERRED_EE` is unset or set to `0`; keep the input,
+precision and resource limits unchanged. This is not a separate Cargo feature
+or CLI argument. The M1/M2 reuse features disable this path because they
+enable `m1-last-use-reuse`.
+
+The selector is conditional on the existing Prejoin plan, eligible owner
+lifetimes, binary operations and the resource guard. A `DEFERRED_EE` record
+on stderr reports a completed deferred pair. If no pair is selected in an
+accepted Prejoin plan, the existing contraction path runs normally. This is
+not a count failure. Explicit Prejoin admission rejection, timeout and result
+semantics are unchanged.
+
+The research option is scoped to the native CLI. It is not a supported
+option of the typed Rust API, native Python wheel, QuPRS adapter configuration,
+or WASM. Research measurements are limited to selected Linux x86-64 cases at
+432 working bits; they do not certify arbitrary inputs or working precision,
+guarantee speedups, or impose a hard process memory bound. The default remains
+unchanged. Use external resource supervision, as for ordinary CLI execution.
 
 ### Explicit large General mode
 

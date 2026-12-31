@@ -28,6 +28,7 @@ runs:
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
           export PATH=/opt/python/cp312-cp312/bin:$HOME/.cargo/bin:$PATH
           curl --proto "=https" --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain 1.100.1 --component rust-src
+          export RUSTUP_TOOLCHAIN=1.100.1
           python -m pip install maturin==1.8.3 auditwheel==6.8.2
           git show HEAD:crates/rawmocs-python/Cargo.lock | cmp - crates/rawmocs-python/Cargo.lock
           python scripts/wheel_source/wheel_source.py candidate /tmp/source /out --compatibility manylinux_2_28

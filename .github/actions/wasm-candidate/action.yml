@@ -57,6 +57,8 @@ runs:
       if: inputs.mode == 'routine'
       id: dependency-key
       shell: bash
+      env:
+        RUSTUP_TOOLCHAIN: '1.100.1'
       run: |
         set -euo pipefail
         fingerprint=$(
@@ -79,6 +81,7 @@ runs:
       shell: bash
       env:
         MODE: ${{ inputs.mode }}
+        RUSTUP_TOOLCHAIN: '1.100.1'
       run: |
         set -euo pipefail
         case "$MODE" in

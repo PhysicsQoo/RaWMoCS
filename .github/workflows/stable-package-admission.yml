@@ -32,6 +32,8 @@ concurrency:
   cancel-in-progress: true
 jobs:
   crate:
+    env:
+      RUSTUP_TOOLCHAIN: '1.100.1'
     if: github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/heads/release/v') || (github.ref == 'refs/heads/main' && contains(github.event.head_commit.message, '[admit-stable]'))
     runs-on: ubuntu-24.04
     timeout-minutes: 12
@@ -60,6 +62,8 @@ jobs:
           path: ${{ runner.temp }}/stable-crate/
           if-no-files-found: warn
   source:
+    env:
+      RUSTUP_TOOLCHAIN: '1.100.1'
     if: github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/heads/release/v') || (github.ref == 'refs/heads/main' && contains(github.event.head_commit.message, '[admit-stable]'))
     runs-on: ubuntu-24.04
     timeout-minutes: 12

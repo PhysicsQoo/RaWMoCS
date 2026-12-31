@@ -18,7 +18,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         fordblks: usize,
         keepcost: usize,
     }
-    extern "C" {
+    unsafe extern "C" {
         fn mallinfo2() -> MallInfo2;
     }
 

@@ -129,14 +129,90 @@ class StableReleaseTests(unittest.TestCase):
              patch("stable_release.pypi_missing", return_value=file) as check:
             with self.assertRaisesRegex(ValueError, "PyPI incomplete"):
                 verify_pypi(self.r, file)
-            self.assertEqual(check.call_count, 6)
-            self.assertEqual(sleep.call_count, 5)
+            self.assertEqual(check.call_count, 9)
+            self.assertEqual(sleep.call_count, 8)
         with patch("stable_release.authorize_pypi"), patch("stable_release.time.sleep") as sleep, \
              patch("stable_release.pypi_missing", side_effect=ValueError("PyPI file hash conflict")) as check:
             with self.assertRaisesRegex(ValueError, "file hash conflict"):
                 verify_pypi(self.r, file)
             check.assert_called_once()
             sleep.assert_not_called()
+
+
+    def _pypi_readback_fixture(self):
+        names = [f"rawmocs-{self.v}-cp312-cp312-{p}.whl" for p in PLATFORMS]
+        names.append(f"rawmocs-{self.v}.tar.gz")
+        assets = {n: n.encode() for n in names}
+        rows = [{"filename": n, "digests": {"sha256": digest(assets[n])},
+                 "yanked": False, "url": f"https://files.pythonhosted.org/packages/mock/{n}"}
+                for n in names]
+        return assets, rows
+
+    def test_pypi_readback_delayed_partial_visibility(self):
+        from json import dumps
+        from unittest.mock import call
+        from stable_release import verify_pypi
+        assets, rows = self._pypi_readback_fixture()
+        lookups = []
+        downloads = []
+        def registry(url):
+            if "pypi.org/" in url:
+                lookups.append(url)
+                if len(lookups) <= 6:
+                    return 404, b""
+                visible = rows[:2] if len(lookups) == 7 else rows
+                doc = {"info": {"name": "rawmocs", "version": self.v}, "urls": visible}
+                return 200, dumps(doc).encode()
+            name = url.rsplit("/", 1)[-1]
+            downloads.append(name)
+            return 200, assets[name]
+
+        with patch("stable_release.authorize_pypi") as authorize, \
+             patch("stable_release.get", side_effect=registry), \
+             patch("stable_release.time.sleep") as sleep, \
+             patch("stable_release.stage_pypi", side_effect=AssertionError("unexpected upload staging")) as stage:
+            verify_pypi(self.r, assets)
+            authorize.assert_called_once_with(self.r)
+            stage.assert_not_called()
+            self.assertEqual(len(lookups), 8)
+            self.assertEqual(sleep.call_args_list, [call(x) for x in (3, 6, 12, 24, 30, 30, 30)])
+            self.assertEqual(downloads, [x["filename"] for x in rows[:2] + rows])
+
+    def test_pypi_readback_permanent_missing_bounded(self):
+        from unittest.mock import call
+        from stable_release import verify_pypi
+        assets, _ = self._pypi_readback_fixture()
+        with patch("stable_release.authorize_pypi"), \
+             patch("stable_release.get", return_value=(404, b"")) as get, \
+             patch("stable_release.time.sleep") as sleep, \
+             patch("stable_release.stage_pypi", side_effect=AssertionError("unexpected upload staging")) as stage:
+            with self.assertRaisesRegex(ValueError, "PyPI incomplete"):
+                verify_pypi(self.r, assets)
+            self.assertEqual(get.call_args_list, [call(f"https://pypi.org/pypi/rawmocs/{self.v}/json")] * 9)
+            self.assertEqual(sleep.call_args_list, [call(x) for x in (3, 6, 12, 24, 30, 30, 30, 30)])
+            stage.assert_not_called()
+
+    def test_pypi_readback_conflicts_fail_without_retry(self):
+        from json import dumps
+        from stable_release import verify_pypi
+        assets, rows = self._pypi_readback_fixture()
+        info = {"name": "rawmocs", "version": self.v}
+        conflicts = [
+            (info | {"version": "0.0.0"}, rows, "project/version conflict", 1),
+            (info, [rows[0] | {"digests": {"sha256": self.sha}}], "file hash conflict", 1),
+            (info, [rows[0] | {"yanked": True}], "unexpected, duplicate or yanked", 1),
+            (info, rows[:1], "downloaded bytes conflict", 2),
+        ]
+        for metadata, visible, message, calls in conflicts:
+            with self.subTest(message=message), \
+                 patch("stable_release.authorize_pypi"), \
+                 patch("stable_release.time.sleep") as sleep, \
+                 patch("stable_release.get", side_effect=[(200, dumps({"info": metadata, "urls": visible}).encode()),
+                                                           (200, b"wrong bytes")]) as get:
+                with self.assertRaisesRegex(ValueError, message):
+                    verify_pypi(self.r, assets)
+                self.assertEqual(get.call_count, calls)
+                sleep.assert_not_called()
 
     def test_registry_new_and_resume(self):
         rows=[self.base,{"vers":"0.4.0-rc.1","cksum":"c"*64,"yanked":False}]

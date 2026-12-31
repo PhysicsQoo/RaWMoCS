@@ -55,6 +55,10 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
+      - name: Record exact Rust compiler and Cargo identity
+        run: |
+          rustc -Vv
+          cargo -V
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: benchmarks/rust_core -> target
@@ -81,6 +85,10 @@ jobs:
         with:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
+      - name: Record exact Rust compiler and Cargo identity
+        run: |
+          rustc -Vv
+          cargo -V
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: benchmarks/rust_core -> target
@@ -142,6 +150,10 @@ jobs:
           path: .upstream/gpmc-direct
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
+      - name: Record exact Rust compiler and Cargo identity
+        run: |
+          rustc -Vv
+          cargo -V
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: |

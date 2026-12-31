@@ -255,13 +255,16 @@ def stage_pypi(r, assets):
 
 def verify_pypi(r, assets):
     authorize_pypi(r)
-    for n in range(6):
+    # Registry propagation can lag a successful upload. Only an incomplete
+    # admitted set is retried; identity, hash and yank conflicts still raise
+    # immediately. At most nine reads and 165 seconds of scheduled sleep.
+    for delay in (0, 3, 6, 12, 24, 30, 30, 30, 30):
+        if delay:
+            time.sleep(delay)
         if not pypi_missing(r, assets):
             print("STABLE_PYPI_PUBLICATION_VERIFIED",r["version"],flush=True)
             return
-        if n < 5:
-            time.sleep(3)
-    raise ValueError("PyPI incomplete; rerun with the same approved request after inspection")
+    raise ValueError("PyPI incomplete; inspect registry before any retry")
 
 def preflight(r,assets):
     state=checked_state(r);tag="v"+r["version"];actual=tag_commit(tag);existing=releases(tag)

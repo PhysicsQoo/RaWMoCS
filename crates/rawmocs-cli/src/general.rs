@@ -714,7 +714,9 @@ fn solve_policy_diagnostic(
     };
     let clauses = root.unwrap_or_else(|| p.clauses.clone());
     let result = engine.count(clauses, (1..=p.n).collect(), diagnostics);
-    if result.is_ok() && let Some(r) = engine.separator {
+    if result.is_ok()
+        && let Some(r) = engine.separator
+    {
         diagnostics.separator = Some(SeparatorStats {
             checks: r.checks,
             overrides: r.overrides,

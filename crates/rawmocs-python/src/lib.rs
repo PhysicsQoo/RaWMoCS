@@ -104,7 +104,7 @@ fn finish(py: Python<'_>, outcome: Result<SolveReport, SolveFailure>) -> PyResul
 fn solve_text(py: Python<'_>, cnf: String, digits: u32, mode: &str, timeout_ms: Option<u64>, large_general: bool, token: Option<PyRef<'_, NativeCancellationToken>>) -> PyResult<Py<PyDict>> {
     let opt = options(digits, mode, timeout_ms, large_general);
     let token = token.map(|t| Arc::clone(&t.inner));
-    let outcome = py.allow_threads(move || {
+    let outcome = py.detach(move || {
         let opt = opt?;
         match token {
             Some(t) => rawmocs_mpfr::solve_text_cancellable(&cnf, opt, &t),
@@ -119,7 +119,7 @@ fn solve_text(py: Python<'_>, cnf: String, digits: u32, mode: &str, timeout_ms: 
 fn solve_file(py: Python<'_>, path: PathBuf, digits: u32, mode: &str, timeout_ms: Option<u64>, large_general: bool, token: Option<PyRef<'_, NativeCancellationToken>>) -> PyResult<Py<PyDict>> {
     let opt = options(digits, mode, timeout_ms, large_general);
     let token = token.map(|t| Arc::clone(&t.inner));
-    let outcome = py.allow_threads(move || {
+    let outcome = py.detach(move || {
         let opt = opt?;
         match token {
             Some(t) => rawmocs_mpfr::solve_file_cancellable(path.as_os_str(), opt, &t),
@@ -129,7 +129,8 @@ fn solve_file(py: Python<'_>, path: PathBuf, digits: u32, mode: &str, timeout_ms
     finish(py, outcome)
 }
 
-#[pymodule]
+// Preserve the pre-0.28 module GIL contract; free-threaded Python is not admitted.
+#[pymodule(gil_used = true)]
 fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<NativeCancellationToken>()?;
     m.add("NativeSolveError", m.py().get_type::<NativeSolveError>())?;

@@ -141,12 +141,11 @@ mod unix {
         let started = Instant::now();
         loop {
             owner.assert_running()?;
-            if let Ok(s) = fs::read_to_string(path) {
-                if let Ok(value) = s.parse::<u64>() {
-                    if value >= 3 {
-                        return Ok(value);
-                    }
-                }
+            if let Ok(s) = fs::read_to_string(path)
+                && let Ok(value) = s.parse::<u64>()
+                && value >= 3
+            {
+                return Ok(value);
             }
             if started.elapsed() > Duration::from_secs(5) {
                 return Err("grandchild heartbeat never became live".into());

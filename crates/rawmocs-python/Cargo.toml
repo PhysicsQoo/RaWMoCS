@@ -1,7 +1,7 @@
 [package]
 name = "rawmocs-python"
 version = "0.5.2"
-edition = "2021"
+edition = "2024"
 license = "MIT"
 publish = false
 
@@ -17,5 +17,5 @@ m1-last-use-reuse = ["rawmocs_mpfr/m1-last-use-reuse"]
 m2-buffer-reuse = ["m1-last-use-reuse", "rawmocs_mpfr/m2-buffer-reuse"]
 
 [dependencies]
-pyo3 = { version = "=0.23.5", features = ["extension-module"] }
+pyo3 = { version = "=0.30.1", features = ["extension-module"] }
 rawmocs_mpfr = { package = "rawmocs-cli", path = "../rawmocs-cli", version = "=0.5.2" }

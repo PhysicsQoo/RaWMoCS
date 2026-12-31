@@ -1141,13 +1141,13 @@ fn choose(
                 let mut leaf: Option<Plan> = None;
                 for p in [Some(0), Some(4), None] {
                     for reverse in [true, false] {
-                        if let Some(x) = plan(&f, &ns, (p, reverse), retained, d)? {
-                            if leaf.as_ref().is_none_or(|b| {
+                        if let Some(x) = plan(&f, &ns, (p, reverse), retained, d)?
+                            && leaf.as_ref().is_none_or(|b| {
                                 (x.cost.work, x.cost.peak, x.cost.width)
                                     < (b.cost.work, b.cost.peak, b.cost.width)
-                            }) {
-                                leaf = Some(x);
-                            }
+                            })
+                        {
+                            leaf = Some(x);
                         }
                     }
                 }
@@ -1320,10 +1320,10 @@ fn deferred_pair(p: &Plan) -> Option<(usize, usize)> {
             }
             Some((o.out.len(), i, j))
         })();
-        if let Some(t) = candidate {
-            if best.is_none_or(|b: (usize, usize, usize)| t.0 > b.0) {
-                best = Some(t)
-            }
+        if let Some(t) = candidate
+            && best.is_none_or(|b: (usize, usize, usize)| t.0 > b.0)
+        {
+            best = Some(t)
         }
         by.insert(o.dst, o);
     }

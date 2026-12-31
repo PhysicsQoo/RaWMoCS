@@ -1,68 +1,68 @@
 {
-  "version": "0.5.3",
-  "revision": "8a84de980aca90a5de7c0001371c44e17e8c861e",
-  "admission_run": 52698111718,
+  "version": "0.5.4",
+  "revision": "bbc35fd828279ee163374960c8fbac7bd9a8744f",
+  "admission_run": 52931435765,
   "artifacts": {
     "crate": {
-      "id": 18218848657,
-      "digest": "sha256:44a00c7221c4d5faa13e8c8ae9d8ae3a1d300942a447c87de630422f16dd6277"
+      "id": 18317265214,
+      "digest": "sha256:2385bf77ee183755a49cd3ce5df5e21319f63e26433278c528cb23bfa28d8ed6"
     },
     "source": {
-      "id": 18218273953,
-      "digest": "sha256:589f8edea409c5d40409be771766624a88edc452fe436300312c52221573abf4"
+      "id": 18316595051,
+      "digest": "sha256:3949f50be8a6d62421b4838a1aa406e7d155463fc173d072a7db718463500f61"
     }
   },
-  "notes": "releases/v0.5.3.md",
+  "notes": "releases/v0.5.4.md",
   "wasm": {
-    "run": 52698111718,
-    "id": 18219392818,
-    "digest": "sha256:e80c4dc3768df4057c0be34f3cb8c51537f5f6534b68848401573ab2bf4b6c3a",
-    "review_sha256": "dbb65d16a31cb246414908a6d343fc2b076e8d6a0a2cd4a12e5f03f09c1b230b"
+    "run": 52931435765,
+    "id": 18316746103,
+    "digest": "sha256:d9189f2fb6ba455ee6ddf6a1186650326e23fac2bfc72a8374584fd37589ca6b",
+    "review_sha256": "6e19966702b389a2f8ea90149d29e91395967eed230a4300a43702a2f6e631fa"
   },
   "wheels": {
     "platforms": {
       "manylinux_2_28_x86_64": {
         "producer": {
-          "id": 18219127151,
-          "digest": "sha256:2619a922862b536fc597d1d8f7aaa78a46a5aed5822b8cf7c16593506b56a0e2"
+          "id": 18315802556,
+          "digest": "sha256:2ad843259c316b23caf7d1bfc988f20b6fd8767552e4b475b0b623025f1ccdd5"
         },
         "consumer": {
-          "id": 18219262628,
-          "digest": "sha256:a9461aa4f8ec4bf07b1a8bb53b062ddaa3c42dadaaa77ee050d9147aa3c50b3f"
+          "id": 18314799994,
+          "digest": "sha256:df30654ae62fdedc56e9df714a242601ed2d5f6fd663dfca6decefa57dfe4138"
         }
       },
       "manylinux_2_28_aarch64": {
         "producer": {
-          "id": 18219745053,
-          "digest": "sha256:69befe11a6818ac12b01be1818920a16581c6a2a83db28cfac1de8ad952a1a25"
+          "id": 18315553602,
+          "digest": "sha256:50029cbe8de37a8fae45b8d3059915fbd6f4ea3114742b3a4b8df1b23d7203d3"
         },
         "consumer": {
-          "id": 18219892227,
-          "digest": "sha256:f875561f206b6578714800ffa9fdfdafc4c1d0fa7dc64e7373bfc8c04d87974c"
+          "id": 18315379435,
+          "digest": "sha256:85c4e8c102b9efb8b412e3a501bda3cfcf6ab317f5daec3435ee67224cdb0ea5"
         }
       },
       "macosx_11_0_arm64": {
         "producer": {
-          "id": 18219277322,
-          "digest": "sha256:0c94d9d891cd62136069bff9850201539684bfef1ff461e7b7d85853aa8f8113"
+          "id": 18316296452,
+          "digest": "sha256:d3983fafc594c3b1a66322d9ef58a0a2a2977b281dcdd689833041f001593395"
         },
         "consumer": {
-          "id": 18222007160,
-          "digest": "sha256:42709fed9b9a79b11450dfc739220a992ea8287186ef237ba7ddb267d0544dc5"
+          "id": 18315979399,
+          "digest": "sha256:6580ab087a3b2aa017c65ff2cc002f85a3873aea5566f857aea6465c90b97306"
         }
       },
       "macosx_10_12_x86_64": {
         "producer": {
-          "id": 18219466677,
-          "digest": "sha256:e76e1983f8ec3a7e3af9294a09b8f8eb3a5c3ef0601c70df15636e405164e117"
+          "id": 18316810523,
+          "digest": "sha256:02cee0ab1c4a0a1a3bdb30de5c24d9f79ae1672d48bb6dcde2810ca1883e8f2b"
         },
         "consumer": {
-          "id": 18219807491,
-          "digest": "sha256:77c1172948b239d7c1f2f58c15b71e86825a07eb7f015b97904c18f21e24c1ef"
+          "id": 18316476346,
+          "digest": "sha256:483053064043721886f889b4152a0c5b588cfe73b27eb8d6156974659a5164dd"
         }
       }
     },
-    "review_sha256": "d13e98bcb71a92d5390ad69d48c95e938609f9f4a42de959dbbd2a5256c74efa"
+    "review_sha256": "6cf7890e16cf8419e919ac757e57ada0dc0a943f3cda7adc88f12213bf9a1614"
   },
   "pypi": true
 }

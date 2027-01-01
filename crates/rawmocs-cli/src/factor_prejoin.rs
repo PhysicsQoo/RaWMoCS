@@ -279,8 +279,16 @@ fn edge_remove(edges: &mut EdgeCounts, scope: &[usize]) -> Result<(), String> {
     }
     Ok(())
 }
-fn local_contract<'a>(
-    bucket: impl Iterator<Item = &'a Factor<R>> + Clone,
+trait LocalRead {
+    fn scope(&self) -> &[usize];
+    fn at(&self, i: usize) -> Option<&R>;
+}
+impl LocalRead for Factor<R> {
+    fn scope(&self) -> &[usize] { &self.scope }
+    fn at(&self, i: usize) -> Option<&R> { self.values[i].as_ref() }
+}
+fn local_contract<'a, F: LocalRead + 'a>(
+    bucket: impl Iterator<Item = &'a F> + Clone,
     out: &[usize],
     v: usize,
     size: usize,
@@ -291,7 +299,7 @@ fn local_contract<'a>(
         for (j, positive) in [false, true].into_iter().enumerate() {
             let mut x = Some(one());
             for f in bucket.clone() {
-                let b = &f.values[mask(&f.scope, out, m, v, positive)];
+                let b = f.at(mask(f.scope(), out, m, v, positive));
                 x = match (x, b) {
                     (Some(a), Some(b)) => Some(rmul(&a, b)?),
                     _ => None,
@@ -598,6 +606,10 @@ fn local_frontier_diagnostic<const PROFILE: bool, const ADJ: bool>(
     }
     #[cfg(all(test, feature = "isolated-and-research", target_os = "linux"))]
     if r82 { r82_memory::sample("after_isolated_insert", steps, Some(r82_memory::vec_bytes(fs.iter()))); }
+    // Research comparison: capture descriptors only from accepted, reduced
+    // isolated factors. Stock ownership is unchanged.
+    #[cfg(all(test, feature = "isolated-and-research"))]
+    let mut r84 = std::env::var_os("RAWMOCS_R84_COMPARE").map(|_| r84_borrow::Audit::new(&fs));
     let clauses = p.clauses.iter().zip(scopes);
     #[cfg(feature = "isolated-and-research")]
     let clauses = clauses
@@ -764,6 +776,10 @@ fn local_frontier_diagnostic<const PROFILE: bool, const ADJ: bool>(
         }
         // The opt-in frontier prepares the entire exact result, including
         // scalar folding, before touching ownership, queue, or live costs.
+        #[cfg(all(test, feature = "isolated-and-research"))]
+        if let Some(audit) = &mut r84 {
+            audit.check(&owners[v], &tables, &out, v, size, steps)?;
+        }
         let prepared = if stop_at_bit_cap {
             let bucket = owners[v].iter().map(|id| &tables[id]);
             let result = local_contract(bucket, &out, v, size).and_then(|mut f| {
@@ -878,6 +894,8 @@ fn local_frontier_diagnostic<const PROFILE: bool, const ADJ: bool>(
     if step_cap.is_none() && nodes.len() > RESIDUAL_CAP {
         return Err("residual variable cap".into());
     }
+    #[cfg(all(test, feature = "isolated-and-research"))]
+    if let Some(audit) = r84 { audit.finish(&tables, steps); }
     Ok((tables.into_values().collect(), nodes, scalar, cost))
 }
 fn restrict(
@@ -3727,5 +3745,101 @@ mod r83_compact_initializer {
             assert_eq!(c.at(0),&z); assert_eq!(c.at(2),&one);
             println!("R83,verify,{},{},{}",stock.factors.len(),stock.work,checked);
         } else { panic!("unknown R83 mode"); }
+    }
+}
+
+#[cfg(all(test, feature = "isolated-and-research"))]
+mod r84_borrow {
+    use super::*;
+    struct Compact { scope: Vec<usize>, index: usize, lo: R, hi: R }
+    impl Compact {
+        fn from_accepted(f: &Factor<R>) -> Option<Self> {
+            if f.scope.len() < 4 { return None; }
+            let a = f.values.first()?.as_ref()?;
+            // After reduction, exactly one exceptional value. A first-cell
+            // exception is recognized from the second cell instead.
+            let b = f.values.get(1)?.as_ref()?;
+            let lo = if a == b { a } else if f.values.get(2)?.as_ref()? == a { a } else { b };
+            let mut exceptional = f.values.iter().enumerate().filter(|(_,v)| v.as_ref()!=Some(lo));
+            let (index, hi) = exceptional.next()?;
+            let hi = hi.as_ref()?;
+            if exceptional.next().is_some() { return None; }
+            Some(Self {scope:f.scope.clone(),index,lo:lo.clone(),hi:hi.clone()})
+        }
+    }
+    enum Read<'a> { Dense(&'a Factor<R>), Compact(&'a Compact) }
+    impl LocalRead for Read<'_> {
+        fn scope(&self)->&[usize] { match self {Self::Dense(f)=>&f.scope,Self::Compact(f)=>&f.scope} }
+        fn at(&self,i:usize)->Option<&R> {match self {Self::Dense(f)=>f.values[i].as_ref(),Self::Compact(f)=>Some(if i==f.index{&f.hi}else{&f.lo})}}
+    }
+    pub(super) struct Audit {
+        initial: usize, initial_slots: usize, active: BTreeMap<usize,Compact>,
+        consumed: usize, consumed_slots: usize, touched: usize, output_slots: usize,
+        max_bucket: usize,
+    }
+    impl Audit {
+        pub(super) fn new(fs:&[Factor<R>])->Self {
+            let active:BTreeMap<_,_>=fs.iter().enumerate().filter_map(|(i,f)|Compact::from_accepted(f).map(|c|(i,c))).collect();
+            let initial_slots=active.keys().map(|i|fs[*i].values.len()).sum();
+            Self{initial:active.len(),initial_slots,active,consumed:0,consumed_slots:0,touched:0,output_slots:0,max_bucket:0}
+        }
+        pub(super) fn check(&mut self, ids:&Scope, tables:&BTreeMap<usize,Factor<R>>,out:&[usize],v:usize,size:usize,step:usize)->Result<(),String>{
+            let hits=ids.iter().filter(|id|self.active.contains_key(id)).count();
+            if hits==0{return Ok(());}
+            let mixed:Vec<_>=ids.iter().map(|id|self.active.get(id).map_or(Read::Dense(&tables[id]),Read::Compact)).collect();
+            // One implementation, identical order, exact arithmetic and cap.
+            let dense=local_contract(ids.iter().map(|id|&tables[id]),out,v,size);
+            let borrowed=local_contract(mixed.iter(),out,v,size);
+            assert_eq!(borrowed,dense,"local step {step}, pivot {v}");
+            let result=borrowed?;
+            self.touched+=1;
+            self.output_slots+=result.values.len();
+            self.max_bucket=self.max_bucket.max(hits);
+            for id in ids {
+                if self.active.remove(id).is_some(){self.consumed+=1;self.consumed_slots+=tables[id].values.len();}
+            }
+            Ok(())
+        }
+        pub(super) fn finish(self,tables:&BTreeMap<usize,Factor<R>>,steps:usize){
+            let remaining_slots:usize=self.active.keys().map(|id|tables[id].values.len()).sum();
+            assert_eq!(self.initial,self.consumed+self.active.len());
+            assert_eq!(self.initial_slots,self.consumed_slots+remaining_slots);
+            println!("R84 steps={steps} initial={} slots={} consumed={} consumed_slots={} remaining={} remaining_slots={} touched_buckets={} output_slots={} max_bucket={}",self.initial,self.initial_slots,self.consumed,self.consumed_slots,self.active.len(),remaining_slots,self.touched,self.output_slots,self.max_bucket);
+        }
+    }
+    #[test]
+    fn borrowed_support_and_bit_cap_match(){
+        let mut values=vec![Some(one());16]; values[0]=Some((0.into(),0.into()));
+        let f=Factor{scope:vec![1,2,3,4],values};
+        let c=Compact::from_accepted(&f).unwrap();
+        assert_eq!(c.index,0);
+        let absent=Factor{scope:vec![1],values:vec![None,Some(one())]};
+        let dense = local_contract([&f,&absent].into_iter(),&[2,3,4],1,8);
+        let packed = local_contract([Read::Compact(&c),Read::Dense(&absent)].iter(),&[2,3,4],1,8);
+        assert_eq!(dense,packed);
+        let huge=Factor{scope:vec![1],values:vec![Some((Rational::from(Integer::from(1)<<EXACT_BITS),0.into()));2]};
+        let dense=local_contract([&f,&huge].into_iter(),&[2,3,4],1,8);
+        let packed=local_contract([Read::Compact(&c),Read::Dense(&huge)].iter(),&[2,3,4],1,8);
+        assert_eq!(dense,packed);
+        assert_eq!(dense.unwrap_err(),"exact local bit cap");
+        let mut constant=f.clone();constant.values=vec![Some(one());16];
+        assert!(Compact::from_accepted(&constant).is_none());
+        let mut low=f.clone();low.scope=vec![1,2];low.values.truncate(4);
+        assert!(Compact::from_accepted(&low).is_none());
+    }
+    #[test]
+    #[ignore="private original fixture; exact paired local contractions, no full solve"]
+    fn replay_actual_local_trajectory(){
+        let raw=std::fs::read_to_string(std::env::var("RAWMOCS_R78_FIXTURE").unwrap()).unwrap();
+        let p=parse_emitted(&raw,333).unwrap();
+        let mut diagnostic=SolveDiagnostics::legacy();
+        let (fs,nodes,scalar,cost)=local_frontier_diagnostic::<false,true>(&p,&raw,
+            Control::from(Instant::now()+Duration::from_secs(15)),
+            LocalPolicy{incremental:true,widen:true,step_cap:None,stop_at_bit_cap:false},
+            &mut diagnostic).unwrap();
+        assert_eq!(nodes.len(),36);
+        assert_eq!(cost.peak,104524);
+        assert_eq!(fs.iter().map(|f|f.values.len()).sum::<usize>(),29826);
+        assert!(scalar.is_some());
     }
 }

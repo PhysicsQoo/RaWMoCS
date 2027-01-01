@@ -3318,3 +3318,186 @@ fn ce8_wrong_trace_fallback_recomputes_original_complex_count() {
     let err = ce8_verified_or_choose(&fs, &nodes, &scalar, &local, &[(1, vec![999])], expired).unwrap_err();
     assert!(err.contains("deadline"), "{err}");
 }
+
+// Test-only, in-memory experiment. This is a contract epoch for the exact
+// signed research parent, not a cryptographic binary provenance claim.
+#[cfg(test)]
+const CE9_SOURCE: &str = "rawmocs-0.5.4/66110568/prejoin-verify-v1";
+
+#[cfg(test)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Ce9Binding {
+    raw: String,
+    bits: u32,
+    source: &'static str,
+    policy: (&'static str, bool, bool, bool, bool, bool, bool),
+}
+#[cfg(test)]
+impl Ce9Binding {
+    fn new(raw: &str, bits: u32) -> Self {
+        Self {
+            raw: raw.to_owned(), bits, source: CE9_SOURCE,
+            policy: Self::current_policy(),
+        }
+    }
+    fn current_policy() -> (&'static str, bool, bool, bool, bool, bool, bool) {
+        ("prejoin-zero-cut", std::env::var("RAWMOCS_RESEARCH_DIRECT_BINARY").as_deref()!=Ok("0"),
+         std::env::var("RAWMOCS_RESEARCH_DEFERRED_EE").as_deref()==Ok("1"),
+         cfg!(feature="m1-last-use-reuse"), cfg!(feature="m1-peak-reuse"),
+         cfg!(feature="m2-buffer-reuse"), cfg!(feature="isolated-and-research"))
+    }
+    fn matches(&self, raw: &str, bits: u32) -> bool {
+        self.source == CE9_SOURCE && self.bits == bits && self.policy == Self::current_policy()
+            && self.raw.as_bytes() == raw.as_bytes()
+    }
+}
+#[cfg(test)]
+const CE9_RAW: &str = "p cnf 6 2\nc t wmc\nc p weight 1 -2 3 0\nc p weight -3 1 -1 0\n1 2 3 4 5 6 0\n-1 -2 3 -4 5 -6 0\n";
+
+#[test]
+fn ce9_same_input_binding_rejects_separate_mutations() {
+    let b = Ce9Binding::new(CE9_RAW, 100);
+    assert!(b.matches(CE9_RAW, 100));
+    assert!(!b.matches(&CE9_RAW.replace("-2 3 0","-2 4 0"), 100));
+    assert!(!b.matches(CE9_RAW, 333));
+    let mut stale = b.clone(); stale.source = "other-source";
+    assert!(!stale.matches(CE9_RAW,100));
+    let mut different_policy = b.clone(); different_policy.policy.1 = !different_policy.policy.1;
+    assert!(!different_policy.matches(CE9_RAW,100));
+}
+
+
+#[cfg(test)]
+struct Ce9Certificate {
+    binding: Ce9Binding,
+    trace: Vec<(usize, Vec<usize>)>,
+}
+
+// Test-only entry seam: parse and reconstruct the current local factors on
+// every call. Reuse only the late zero-cut schedule, never old factor values.
+// Same original planning sub-deadline for verify and choose fallback.
+#[cfg(test)]
+fn ce9_prepare<'a>(raw: &str, bits: u32, d: Control<'a>) -> Result<(Local, Control<'a>), String> {
+    d.check("certificate parse deadline")?;
+    let problem = crate::parse_emitted_control(raw, bits, d.token)?;
+    d.check("certificate parsed deadline")?;
+    let start = Instant::now();
+    let pd = d.with_deadline(start + (d.deadline.saturating_duration_since(start)*2/3).min(Duration::from_secs(30)));
+    let local = local_frontier(&problem, raw, pd, true, true)?;
+    pd.check("certificate local deadline")?;
+    Ok((local, pd))
+}
+#[cfg(test)]
+fn ce9_capture(raw: &str, bits: u32, d: Control<'_>) -> Result<Ce9Certificate, String> {
+    let ((fs,nodes,scalar,local), pd) = ce9_prepare(raw,bits,d)?;
+    let (cuts,plans,_) = choose(&fs,&nodes,&scalar,&local,pd)?;
+    if !cuts.is_empty() || plans.len()!=1 || nodes.is_empty() {
+        return Err("not a nonempty zero-cut certificate".into());
+    }
+    let binding = Ce9Binding::new(raw,bits);
+    let trace = plans[0].ops.iter().map(|o|(o.pivot.unwrap_or(0),o.ids.clone())).collect();
+    pd.check("certificate capture deadline")?;
+    Ok(Ce9Certificate{binding,trace})
+}
+#[cfg(test)]
+fn ce9_run(raw: &str, bits: u32, cert: &Ce9Certificate, d: Control<'_>) -> Result<(Outcome,bool),String> {
+    let ((fs,nodes,scalar,local),pd)=ce9_prepare(raw,bits,d)?;
+    let (selected,reuse) = if cert.binding.matches(raw,bits) {
+        ce8_verified_or_choose(&fs,&nodes,&scalar,&local,&cert.trace,pd)?
+    } else {
+        pd.check("certificate binding fallback deadline")?;
+        (choose(&fs,&nodes,&scalar,&local,pd)?,false)
+    };
+    let (cuts,plans,_)=selected;
+    let mut out = None;
+    for (m,plan) in plans.iter().enumerate() {
+        d.check("certificate execute deadline")?;
+        let (f,s)=restrict(&fs,&scalar,&cuts,m)?;
+        out=cadd(out,execute(f,s,plan,bits,d)?);
+    }
+    d.check("certificate final count deadline")?;
+    let o=match out {
+        None=>Outcome::unsat(bits),
+        Some(count) if count.re.is_finite() && count.im.is_finite()=>Outcome{sat:true,count},
+        _=>return Err("nonfinite prejoin".into())
+    };
+    Ok((o,reuse))
+}
+#[test]
+fn ce9_actual_parsed_cnf_reuse_and_clean_binding_fallback() {
+    let d=ce8_control();
+    let mut cert=ce9_capture(CE9_RAW,100,d).unwrap();
+    assert!(!cert.trace.is_empty());
+    let check=|raw:&str,bits:u32,c:&Ce9Certificate,expected_re:i32,expected_im:i32,reused:bool| {
+        let (o,r)=ce9_run(raw,bits,c,ce8_control()).unwrap();
+        let p=parse_emitted(raw,bits).unwrap();
+        let stock=solve(&p,raw,bits).unwrap();
+        assert_eq!(r,reused);
+        assert!(o.sat && stock.sat);
+        assert_eq!(o.count.re,expected_re);
+        assert_eq!(o.count.im,expected_im);
+        assert_eq!(o.count.re,stock.count.re);
+        assert_eq!(o.count.im,stock.count.im);
+    };
+    check(CE9_RAW,100,&cert,14,108,true);
+    let changed=CE9_RAW.replace("-2 3 0","-2 4 0");
+    check(&changed,100,&cert,29,139,false);
+    check(CE9_RAW,333,&cert,14,108,false);
+    cert.binding.source="stale-source";
+    check(CE9_RAW,100,&cert,14,108,false);
+    cert.binding.source=CE9_SOURCE;
+    cert.binding.policy.1=!cert.binding.policy.1;
+    check(CE9_RAW,100,&cert,14,108,false);
+    cert.binding.policy.1=!cert.binding.policy.1;
+    cert.trace[0].1=vec![usize::MAX];
+    check(CE9_RAW,100,&cert,14,108,false);
+    assert!(ce9_run("not DIMACS",100,&cert,ce8_control()).is_err());
+    let expired:Control<'_>=Instant::now().into();
+    assert!(ce9_run(CE9_RAW,100,&cert,expired).is_err());
+}
+
+// Research replay only: actual private inputs stay external to the repository.
+#[test]
+fn ce10_authentic_fixture_cold_reuse_and_scoped_refusal() {
+    let dir = std::path::PathBuf::from(std::env::var("CE10_FIXTURE_DIR").expect("must bind archived fixtures"));
+    let raw = std::fs::read_to_string(dir.join("g03.cnf")).unwrap();
+    let negative = std::fs::read_to_string(dir.join("qpeexact8.cnf")).unwrap();
+    let bits=333;
+    let deadline=|| Control::from(Instant::now()+Duration::from_secs(10));
+    let start=Instant::now();
+    let cert=ce9_capture(&raw,bits,deadline()).unwrap();
+    assert!(!cert.trace.is_empty());
+    let capture_ns=start.elapsed().as_nanos();
+    let start=Instant::now();
+    let (out,reused)=ce9_run(&raw,bits,&cert,deadline()).unwrap();
+    let reuse_ns=start.elapsed().as_nanos();
+    let start=Instant::now();
+    let p=parse_emitted(&raw,bits).unwrap();
+    let stock=solve(&p,&raw,bits).unwrap();
+    let stock_ns=start.elapsed().as_nanos();
+    println!("G03 ops={} bits={} capture_ns={} reuse_ns={} stock_ns={} reuse={} sat={} re={} im={}",cert.trace.len(),bits,capture_ns,reuse_ns,stock_ns,reused,out.sat,out.count.re,out.count.im);
+    assert!(reused && out.sat && stock.sat);
+    assert_eq!(out.count.re,stock.count.re);
+    assert_eq!(out.count.im,stock.count.im);
+    assert_eq!(out.count.re,-32);
+    assert_eq!(out.count.im,0);
+    let start=Instant::now();
+    match ce9_capture(&negative,bits,deadline()) {
+        Err(e) => assert_eq!(e,"not a nonempty zero-cut certificate"),
+        Ok(_) => panic!("expected the archived empty-residual input to refuse capture"),
+    }
+    let refuse_ns=start.elapsed().as_nanos();
+    let start=Instant::now();
+    let (out,reused)=ce9_run(&negative,bits,&cert,deadline()).unwrap();
+    let fallback_ns=start.elapsed().as_nanos();
+    let start=Instant::now();
+    let p=parse_emitted(&negative,bits).unwrap();
+    let stock=solve(&p,&negative,bits).unwrap();
+    let stock_ns=start.elapsed().as_nanos();
+    println!("QPEexact8 bits={} refuse_ns={} fallback_ns={} stock_ns={} reuse={} sat={} re={} im={}",bits,refuse_ns,fallback_ns,stock_ns,reused,out.sat,out.count.re,out.count.im);
+    assert!(!reused && !out.sat && !stock.sat);
+    assert_eq!(out.count.re,stock.count.re);
+    assert_eq!(out.count.im,stock.count.im);
+    assert_eq!(out.count.re,0);
+    assert_eq!(out.count.im,0);
+}

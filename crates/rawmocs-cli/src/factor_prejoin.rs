@@ -370,10 +370,10 @@ struct LocalPolicy {
 }
 
 #[cfg(feature = "isolated-and-research")]
-struct IsolatedAndFactors {
+struct IsolatedAndFactors<T = Factor<R>> {
     used: Vec<bool>,
     gone: Vec<bool>,
-    factors: Vec<Factor<R>>,
+    factors: Vec<T>,
     work: usize,
 }
 
@@ -388,6 +388,24 @@ fn isolated_and_factors(
     initial: usize,
     d: Control<'_>,
 ) -> Result<IsolatedAndFactors, String> {
+    isolated_and_factors_with(p, weights, scopes, initial, d, |scope, index, lo, hi| {
+        let mut values = vec![Some(lo.clone()); 1usize << scope.len()];
+        values[index] = Some(hi.clone());
+        Factor { scope, values }
+    })
+}
+
+// Share the exact recognizer and admission bookkeeping; only the representation
+// of an already accepted factor differs in the research initializer.
+#[cfg(feature = "isolated-and-research")]
+fn isolated_and_factors_with<T>(
+    p: &Problem,
+    weights: &[[R; 2]],
+    scopes: &[Vec<usize>],
+    initial: usize,
+    d: Control<'_>,
+    mut emit: impl FnMut(Vec<usize>, usize, &R, &R) -> T,
+) -> Result<IsolatedAndFactors<T>, String> {
     let mut used = vec![false; p.clauses.len()];
     let mut gone = vec![false; p.n + 1];
     let mut output = Vec::new();
@@ -468,9 +486,7 @@ fn isolated_and_factors(
             }
         }
         let [lo, hi] = &weights[z - 1];
-        let mut values = vec![Some(lo.clone()); n];
-        values[index] = Some(hi.clone());
-        output.push(Factor { scope, values });
+        output.push(emit(scope, index, lo, hi));
         for &j in set {
             used[j] = true;
         }
@@ -3625,5 +3641,91 @@ mod r82_memory {
         sample("returned",55,Some(vec_bytes(fs.iter())));
         drop(fs);
         sample("dropped",55,None);
+    }
+}
+
+#[cfg(all(test, feature = "isolated-and-research", target_os = "linux"))]
+mod r83_compact_initializer {
+    use super::*;
+    struct Compact {
+        scope: Vec<usize>,
+        index: usize,
+        lo: R,
+        hi: R,
+    }
+    impl Compact {
+        fn at(&self, i: usize) -> &R {
+            if i == self.index { &self.hi } else { &self.lo }
+        }
+    }
+    fn compact(scope: Vec<usize>, index: usize, lo: &R, hi: &R) -> Compact {
+        Compact { scope, index, lo: lo.clone(), hi: hi.clone() }
+    }
+    #[test]
+    #[ignore = "private source-authenticated fixtures; isolated lowering stage only"]
+    fn paired_compact_initializer() {
+        let mode=std::env::var("RAWMOCS_R83_MODE").unwrap();
+        let raw=std::fs::read_to_string(std::env::var("RAWMOCS_R78_FIXTURE").unwrap()).unwrap();
+        let p=parse_emitted(&raw,333).unwrap();
+        // Use the same local exact weight and sorted-scope semantics;
+        // the original recognizer is invoked rather than reconstructed.
+        let mut weights=vec![[one(),one()];p.n];
+        for line in raw.lines() {
+            let a:Vec<_>=line.split_whitespace().collect();
+            if a.len()==7 && a[..3]==["c","p","weight"] {
+                let l:i32=a[3].parse().unwrap();
+                weights[l.unsigned_abs() as usize-1][usize::from(l>0)]=
+                    checked((decimal(a[4]).unwrap(),decimal(a[5]).unwrap())).unwrap();
+            }
+        }
+        let scopes:Vec<Vec<usize>>=p.clauses.iter().map(|c|
+            c.iter().map(|l|l.unsigned_abs() as usize).collect::<Scope>()
+                .into_iter().collect()).collect();
+        let initial=2*p.n+scopes.iter().map(|s|1usize<<s.len()).sum::<usize>();
+        assert!(p.clauses.len()<=16000 && scopes.iter().all(|s|s.len()<=9) && initial<=LIVE);
+        let d=Control::from(Instant::now()+Duration::from_secs(15));
+        r82_memory::sample("r83_before",0,None);
+        let started=Instant::now();
+        if mode=="stock" {
+            let result=isolated_and_factors(&p,&weights,&scopes,initial,d).unwrap();
+            let elapsed=started.elapsed().as_nanos();
+            let slots:usize=result.factors.iter().map(|f|f.values.len()).sum();
+            assert_eq!(slots,result.work);
+            println!("R83,{mode},{},{},{},{elapsed}",result.factors.len(),result.work,slots);
+            r82_memory::sample("r83_after",0,Some(r82_memory::vec_bytes(result.factors.iter())));
+            std::hint::black_box(&result);
+        } else if mode=="compact" {
+            let result=isolated_and_factors_with(&p,&weights,&scopes,initial,d,compact).unwrap();
+            let elapsed=started.elapsed().as_nanos();
+            let logical=result.factors.iter().map(|f|1usize<<f.scope.len()).sum::<usize>();
+            assert_eq!(logical,result.work);
+            let n=result.factors.len();
+            println!("R83,{mode},{n},{},{},{elapsed}",result.work,2*n);
+            let inline=result.factors.capacity()*std::mem::size_of::<Compact>()
+                +result.factors.iter().map(|f|f.scope.capacity()*std::mem::size_of::<usize>()).sum::<usize>();
+            r82_memory::sample("r83_after",0,Some(inline));
+            std::hint::black_box(&result);
+        } else if mode=="verify" {
+            let stock=isolated_and_factors(&p,&weights,&scopes,initial,d).unwrap();
+            let packed=isolated_and_factors_with(&p,&weights,&scopes,initial,d,compact).unwrap();
+            assert_eq!(stock.used,packed.used);
+            assert_eq!(stock.gone,packed.gone);
+            assert_eq!(stock.work,packed.work);
+            assert_eq!(stock.factors.len(),packed.factors.len());
+            let mut checked=0;
+            for (dense,c) in stock.factors.iter().zip(&packed.factors) {
+                assert_eq!(dense.scope,c.scope);
+                for (i,value) in dense.values.iter().enumerate() {
+                    assert_eq!(value.as_ref(),Some(c.at(i)));
+                    checked+=1;
+                }
+            }
+            // Exact zeros are still supported cells, not absent support.
+            let z=(Rational::from(0),Rational::from(0));
+            let one=one();
+            let c=compact(vec![1,2],2,&z,&one);
+            assert_eq!(c.at(0),&z); assert_eq!(c.at(2),&one);
+            println!("R83,verify,{},{},{}",stock.factors.len(),stock.work,checked);
+        } else { panic!("unknown R83 mode"); }
     }
 }

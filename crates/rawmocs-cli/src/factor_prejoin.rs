@@ -1513,6 +1513,31 @@ fn execute_impl_diagnostic<const BINARY: bool>(
     d: Control<'_>,
     diagnostics: &mut SolveDiagnostics,
 ) -> Result<Cell<C>, String> {
+    #[cfg(all(test, feature = "isolated-and-research"))]
+    let r78_phase = if std::env::var_os("RAWMOCS_R78_TRACE").is_some() {
+        let mut units = 0usize;
+        let mut exceptions = 0usize;
+        let mut absent = 0usize;
+        let mut unit_except = 0usize;
+        let mut typed_slots = 0usize;
+        for f in &fs {
+            let mut n = 0usize;
+            let mut f_absent = 0usize;
+            for c in &f.values {
+                match c {
+                    None => { absent += 1; f_absent += 1; }
+                    Some((re, im)) if *re == 1 && *im == 0 => units += 1,
+                    Some(_) => { exceptions += 1; n += 1; }
+                }
+            }
+            if f_absent == 0 && n == 1 {
+                unit_except += 1;
+                typed_slots += f.values.len();
+            }
+        }
+        println!("R78 conversion input factors={} units={} exceptions={} none={} typed_factors={} typed_slots={} initial_ops={} first_width={} bits={}", fs.len(),units,exceptions,absent,unit_except,typed_slots,p.ops.len(),p.ops.first().map_or(0,|x|x.out.len()),bits);
+        Some(Instant::now())
+    } else { None };
     let mut tables: BTreeMap<usize, Factor<C>> = fs
         .into_iter()
         .enumerate()
@@ -1526,6 +1551,11 @@ fn execute_impl_diagnostic<const BINARY: bool>(
             )
         })
         .collect();
+    #[cfg(all(test, feature = "isolated-and-research"))]
+    if let Some(t) = r78_phase {
+        let present = tables.values().flat_map(|f| &f.values).filter(|x|x.is_some()).count();
+        println!("R78 converted cells={} present={} mpfr_components={} conversion_ns={}",tables.values().map(|f|f.values.len()).sum::<usize>(),present,2*present,t.elapsed().as_nanos());
+    }
     let mut live = tables.values().map(|f| f.values.len()).sum::<usize>();
     let mut cost = Cost {
         peak: live + p.extra,
@@ -3266,6 +3296,25 @@ mod r75_exceptional_factor {
             let (actual,visits,exceptional)=contract(&bucket,&out,pivot).unwrap();
             assert_eq!(actual,expected);
             println!("R77 actual selected first local bucket exact: output_cells={} visits={} exceptional_products={} typed_owners={}",actual.values.len(),visits,exceptional,typed);
+        }
+    }
+}
+
+#[cfg(all(test, feature = "isolated-and-research"))]
+mod r78_qwalk_execution {
+    use super::*;
+    #[test]
+    #[ignore = "private original QWalk5 source, explicit opt-in"]
+    fn qwalk5_stock_prejoin_end_to_end_exposure() {
+        let raw=std::fs::read_to_string(std::env::var("RAWMOCS_R78_FIXTURE").unwrap()).unwrap();
+        let bits=333;
+        let p=parse_emitted(&raw,bits).unwrap();
+        let mut diagnostic=SolveDiagnostics::legacy();
+        let start=Instant::now();
+        let d=Control::from(start+Duration::from_secs(45));
+        match solve_diagnostic(&p,&raw,bits,d,false,&mut diagnostic) {
+            Ok(out) => println!("R78 stock success sat={} real={} imag={} elapsed_ns={} diagnostic={:?}",out.sat,out.count.re,out.count.im,start.elapsed().as_nanos(),diagnostic),
+            Err(e) => println!("R78 stock refused reason={} elapsed_ns={} diagnostic={:?}",e,start.elapsed().as_nanos(),diagnostic),
         }
     }
 }

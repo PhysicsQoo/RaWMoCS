@@ -3501,3 +3501,55 @@ fn ce10_authentic_fixture_cold_reuse_and_scoped_refusal() {
     assert_eq!(out.count.re,0);
     assert_eq!(out.count.im,0);
 }
+
+// Research-only: weight-only authentic fixture mutations. Strict raw skeleton
+// equality (including literal IDs/line ordering), same precision and policy;
+// the current local factors are always reconstructed by ce9_run.
+#[cfg(test)]
+fn ce12_fixture_skeleton(raw: &str) -> Option<Vec<String>> {
+    raw.lines().map(|line| {
+        let t: Vec<_> = line.split_whitespace().collect();
+        if t.starts_with(&["c", "p", "weight"]) {
+            if t.len()!=7 || t[6]!="0" {return None;}
+            Some(format!("c p weight {} <value> <value> 0",t[3]))
+        } else {Some(line.to_owned())}
+    }).collect()
+}
+#[cfg(test)]
+fn ce12_rebind_fixture(raw:&str,bits:u32,c:&Ce9Certificate,d:Control<'_>) -> Result<(Outcome,bool),String> {
+    let a=ce12_fixture_skeleton(&c.binding.raw);
+    let b=ce12_fixture_skeleton(raw);
+    if a.is_none() || a!=b || c.binding.bits!=bits || c.binding.source!=CE9_SOURCE
+        || c.binding.policy!=Ce9Binding::current_policy() {
+        return ce9_run(raw,bits,c,d);
+    }
+    // Do not reuse counts/values or assume plan validity: ce9_run verifies
+    // the original operations against current live factors, then executes.
+    let mut bound=c.binding.clone(); bound.raw=raw.to_owned();
+    let candidate=Ce9Certificate{binding:bound,trace:c.trace.clone()};
+    ce9_run(raw,bits,&candidate,d)
+}
+#[test]
+fn ce12_crossweight_authentic_g03_rebuild_and_verify() {
+    let dir=std::path::PathBuf::from(std::env::var("CE10_FIXTURE_DIR").unwrap());
+    let raw=std::fs::read_to_string(dir.join("g03.cnf")).unwrap(); let bits=333;
+    let c=ce9_capture(&raw,bits,ce8_control()).unwrap();
+    let a="c p weight 1 -1.0 0.0 0"; let b="c p weight -1 1.0 0.0 0";
+    assert_eq!(raw.matches(a).count(),1);assert_eq!(raw.matches(b).count(),1);
+    // Both literal weights multiplied by Gaussian integer (2+i): every
+    // assignment includes exactly one of the two, so count scales exactly.
+    let scaled=raw.replace(a,"c p weight 1 -2.0 -1.0 0").replace(b,"c p weight -1 2.0 1.0 0");
+    let zero=raw.replace(a,"c p weight 1 0.0 0.0 0").replace(b,"c p weight -1 0.0 0.0 0");
+    for (name,input,er,ei) in [("scaled",&scaled,-64,-32),("zero",&zero,0,0)] {
+        assert_ne!(input,&raw); assert_eq!(ce12_fixture_skeleton(input),ce12_fixture_skeleton(&raw));
+        let start=Instant::now();let (out,used)=ce12_rebind_fixture(input,bits,&c,ce8_control()).unwrap();let ns=start.elapsed().as_nanos();
+        let p=parse_emitted(input,bits).unwrap();let stock=solve(&p,input,bits).unwrap();
+        assert_eq!((out.sat,&out.count.re,&out.count.im),(stock.sat,&stock.count.re,&stock.count.im));assert_eq!(out.count.re,er);assert_eq!(out.count.im,ei);
+        println!("CE12 {} reuse={} sat={} re={} im={} ns={}",name,used,out.sat,out.count.re,out.count.im,ns);
+        if name=="scaled" {assert!(used&&out.sat);}
+    }
+    let mut invalid=Ce9Certificate{binding:c.binding.clone(),trace:c.trace.clone()};invalid.trace[0].1=vec![usize::MAX];
+    let (out,used)=ce12_rebind_fixture(&scaled,bits,&invalid,ce8_control()).unwrap();assert!(!used&&out.sat);assert_eq!(out.count.re,-64);assert_eq!(out.count.im,-32);
+    let (out,used)=ce12_rebind_fixture(&scaled,100,&c,ce8_control()).unwrap();assert!(!used&&out.sat);assert_eq!(out.count.re,-64);assert_eq!(out.count.im,-32);
+    println!("CE12 invalid-certificate and changed-precision fallback exact");
+}

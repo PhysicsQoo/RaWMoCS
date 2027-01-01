@@ -3318,3 +3318,139 @@ mod r78_qwalk_execution {
         }
     }
 }
+
+#[cfg(all(test, feature = "isolated-and-research"))]
+mod r79_compact_first_consumer {
+    use super::*;
+    enum Stored {
+        Dense(Factor<C>),
+        UnitExcept { scope: Vec<usize>, index: usize, exception: Cell<C> },
+    }
+    impl Stored {
+        fn scope(&self) -> &[usize] {
+            match self { Self::Dense(f) => &f.scope, Self::UnitExcept { scope, .. } => scope }
+        }
+        fn get<'a>(&'a self, i: usize, unit: &'a Cell<C>) -> &'a Cell<C> {
+            match self {
+                Self::Dense(f) => &f.values[i],
+                Self::UnitExcept { index, exception, .. } => if i == *index { exception } else { unit },
+            }
+        }
+    }
+    fn compact(f: &Factor<R>, bits: u32) -> Stored {
+        let mut exception = None;
+        let mut eligible = true;
+        for (i, c) in f.values.iter().enumerate() {
+            match c {
+                None => { eligible = false; break; },
+                Some((a, b)) if *a == 1 && *b == 0 => {},
+                Some(_) if exception.is_none() => exception = Some(i),
+                Some(_) => { eligible = false; break; },
+            }
+        }
+        if eligible {
+            if let Some(i) = exception {
+                return Stored::UnitExcept { scope: f.scope.clone(), index: i, exception: mpfr(f.values[i].clone(), bits) };
+            }
+        }
+        Stored::Dense(Factor { scope: f.scope.clone(), values: f.values.iter().cloned().map(|v| mpfr(v, bits)).collect() })
+    }
+    fn index(scope: &[usize], op: &Op, m: usize, positive: bool) -> usize {
+        scope.iter().enumerate().fold(0, |a,(i,v)| {
+            let b = if Some(*v)==op.pivot { positive } else { m & (1<<op.out.binary_search(v).unwrap()) != 0 };
+            a | (usize::from(b)<<i)
+        })
+    }
+    fn consume(bucket: &[Stored], op: &Op, bits: u32, d: Control<'_>) -> Result<Vec<Cell<C>>,String> {
+        let unit=Some(C::one(bits));
+        let mut scratch=Scratch::new(bits);
+        let mut values=Vec::with_capacity(1<<op.out.len());
+        for m in 0..1<<op.out.len() {
+            if m%4096==0 { deadline(d)?; }
+            let mut branch=|pos:bool| -> Cell<C> {
+                let mut x=C::one(bits);
+                if bucket.len()==2 {
+                    let a=bucket[0].get(index(bucket[0].scope(),op,m,pos),&unit);
+                    let b=bucket[1].get(index(bucket[1].scope(),op,m,pos),&unit);
+                    return binary_branch(&mut scratch,&mut x,a,b).then_some(x);
+                }
+                for f in bucket {
+                    let y=f.get(index(f.scope(),op,m,pos),&unit).as_ref()?;
+                    scratch.multiply(&mut x,y);
+                }
+                Some(x)
+            };
+            let a=branch(false);
+            let b=if op.pivot.is_some(){branch(true)} else{None};
+            values.push(cadd(a,b));
+        }
+        Ok(values)
+    }
+    fn equal(a:&Cell<C>,b:&Cell<C>)->bool{
+        match (a,b) {
+            (None,None)=>true,
+            (Some(a),Some(b))=>a.re==b.re && a.im==b.im
+            && a.re.prec()==b.re.prec() && a.im.prec()==b.im.prec()
+            && a.re.is_sign_negative()==b.re.is_sign_negative()
+            && a.im.is_sign_negative()==b.im.is_sign_negative(),
+            _=>false
+        }
+    }
+    #[test]
+    #[ignore = "private exact QWalk5 fixture; explicit opt-in"]
+    fn qwalk_first_native_consumer_compact_payload() {
+        let raw=std::fs::read_to_string(std::env::var("RAWMOCS_R78_FIXTURE").unwrap()).unwrap();
+        let bits=333;
+        let p=parse_emitted(&raw,bits).unwrap();
+        let d=Control::from(Instant::now()+Duration::from_secs(15));
+        let mut diagnostics=SolveDiagnostics::legacy();
+        let (fs,nodes,scalar,local)=local_frontier_diagnostic::<false,true>(&p,&raw,d,LocalPolicy{incremental:true,widen:true,step_cap:None,stop_at_bit_cap:false},&mut diagnostics).unwrap();
+        let (cuts,plans,_)=choose(&fs,&nodes,&scalar,&local,d).unwrap();
+        assert!(cuts.is_empty());
+        let (fs,_)=restrict(&fs,&scalar,&cuts,0).unwrap();
+        let is_typed=|f:&Factor<R>| f.values.iter().all(Option::is_some)
+            && f.values.iter().filter(|c| c.as_ref().is_some_and(|(a,b)| *a!=1 || *b!=0)).count()==1;
+        let first=&plans[0].ops[0];
+        println!("R79 first planned op ids={:?} typed_initial={}", first.ids, first.ids.iter().filter(|&&i| i<fs.len() && is_typed(&fs[i])).count());
+        // Select the earliest actual consumer with only initial operands and
+        // at least one typed operand. Never reconstruct generated factors.
+        let (step,op)=plans[0].ops.iter().enumerate().find(|(_,op)| {
+            op.ids.iter().all(|&i|i<fs.len()) && op.ids.iter().any(|&i|is_typed(&fs[i]))
+        }).expect("no typed initial-only consumer");
+        let raw_inputs=op.ids.iter().map(|&i| &fs[i]).collect::<Vec<_>>();
+        let dense_start=Instant::now();
+        let dense=raw_inputs.iter().map(|f| Stored::Dense(Factor {scope:f.scope.clone(),values:f.values.iter().cloned().map(|v|mpfr(v,bits)).collect()})).collect::<Vec<_>>();
+        let dense_ns=dense_start.elapsed().as_nanos();
+        let compact_start=Instant::now();
+        let typed=raw_inputs.iter().map(|f| compact(f,bits)).collect::<Vec<_>>();
+        let compact_ns=compact_start.elapsed().as_nanos();
+        let mut typed_cells=1usize; // shared unit, allocated once by consumer
+        let mut ntyped=0;
+        for f in &typed {
+            match f {
+                Stored::Dense(f)=>typed_cells+=f.values.iter().filter(|v|v.is_some()).count(),
+                Stored::UnitExcept{..}=>{ntyped+=1;typed_cells+=1;}
+            }
+        }
+        let dense_cells=raw_inputs.iter().flat_map(|f|&f.values).filter(|v|v.is_some()).count();
+        assert!(ntyped>0);
+        let a_start=Instant::now();
+        let a=consume(&dense,op,bits,d).unwrap();
+        let a_ns=a_start.elapsed().as_nanos();
+        let b_start=Instant::now();
+        let b=consume(&typed,op,bits,d).unwrap();
+        let b_ns=b_start.elapsed().as_nanos();
+        assert_eq!(a.len(),b.len());
+        assert!(a.iter().zip(&b).all(|(a,b)|equal(a,b)));
+        // Numeric zero is present; absence must remain dense.
+        let z=Factor{scope:vec![1],values:vec![Some(one()),Some((Rational::from(0),Rational::from(0)))]};
+        let absent=Factor{scope:vec![1],values:vec![Some(one()),None]};
+        assert!(matches!(compact(&z,bits),Stored::UnitExcept{..}));
+        assert!(matches!(compact(&absent,bits),Stored::Dense(_)));
+        let (kept,scalar)=restrict(&[z.clone()],&Some(one()),&[1],1).unwrap();
+        assert!(kept.is_empty() && scalar==z.values[1]);
+        let (excluded,scalar)=restrict(&[z],&Some(one()),&[1],0).unwrap();
+        assert!(excluded.is_empty() && scalar==Some(one()));
+        println!("R79 earliest typed initial-only op step={} ids={:?} pivot={:?} width={} typed={} dense_mpfr_cells={} compact_mpfr_cells={} exact_out={} dense_convert_ns={} compact_convert_ns={} dense_consume_ns={} compact_consume_ns={}",step,op.ids,op.pivot,op.out.len(),ntyped,dense_cells,typed_cells,a.len(),dense_ns,compact_ns,a_ns,b_ns);
+    }
+}

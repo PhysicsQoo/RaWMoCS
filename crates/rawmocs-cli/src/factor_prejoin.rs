@@ -709,6 +709,12 @@ fn local_frontier_diagnostic<const PROFILE: bool, const ADJ: bool>(
         if proposed.work > LOCAL_WORK || proposed.peak > LIVE {
             return Err("local budget".into());
         }
+        #[cfg(all(test, feature = "isolated-and-research"))]
+        if step_cap.is_none() && std::env::var_os("RAWMOCS_R77_TRACE").is_some() {
+            r75_exceptional_factor::compare_first_typed_bucket(
+                &owners[v], &tables, &out, v, steps,
+            )?;
+        }
         // The opt-in frontier prepares the entire exact result, including
         // scalar folding, before touching ownership, queue, or live costs.
         let prepared = if stop_at_bit_cap {
@@ -3147,5 +3153,119 @@ mod r75_exceptional_factor {
         assert_eq!(actual,expected);
         assert_eq!(actual.values,[Some((0.into(),0.into())),Some(((-1).into(),3.into()))]);
         assert_ne!(actual.values[0],None);
+    }
+
+    pub(super) fn compare_first_typed_bucket(
+        ids: &Scope, tables: &BTreeMap<usize, Factor<R>>,
+        out: &[usize], v: usize, steps: usize,
+    ) -> Result<(), String> {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        static VISITED: AtomicBool = AtomicBool::new(false);
+        let typed = ids.iter().filter(|&&i|i<738).count();
+        if typed==0 || VISITED.swap(true,Ordering::Relaxed) {
+            return Ok(());
+        }
+        let mut compact = BTreeMap::new();
+        for &i in ids.iter().filter(|&&i|i<738) {
+            let f=&tables[&i];
+            let different=f.values.iter().enumerate().filter(|(_,c)| c.as_ref()!=Some(&one())).collect::<Vec<_>>();
+            assert_eq!(different.len(),1);
+            let (index,value)=different[0];
+            compact.insert(i,UnitExcept{scope:f.scope.clone(),index,value:value.as_ref().unwrap().clone()});
+        }
+        let expected=local_contract(ids.iter().map(|id|&tables[id]),out,v,1<<out.len())?;
+        let bucket=ids.iter().map(|id|match compact.get(id) {
+            Some(f)=>Input::Exceptional(f), None=>Input::Dense(&tables[id])
+        }).collect::<Vec<_>>();
+        let (actual,visits,exceptional)=contract(&bucket,out,v)?;
+        assert_eq!(actual,expected);
+        let input_dense=ids.iter().filter(|&&i|i<738).map(|i|tables[i].values.len()).sum::<usize>();
+        let output_exceptions=actual.values.iter().filter(|c|c.as_ref()!=Some(&one())).count();
+        println!("R77 actual first typed local pivot step={} pivot={} width={} owners={} typed={} dense_typed_inputs={} exact_out_cells={} out_not_unit={} visits={} exception_products={}",
+                 steps,v,out.len(),ids.len(),typed,input_dense,actual.values.len(),output_exceptions,visits,exceptional);
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "private original QWalk5 fixture; explicitly opt in"]
+    fn qwalk5_native_local_route_exposure() {
+        let raw = std::fs::read_to_string(std::env::var("RAWMOCS_R77_FIXTURE").unwrap()).unwrap();
+        let p=parse_emitted(&raw,333).unwrap();
+        let d=Control::from(Instant::now()+Duration::from_secs(15));
+        let start=Instant::now();
+        match local_frontier_probe::<true,true>(&p,&raw,d,true,true,None) {
+            Ok((fs,nodes,_,cost)) => println!("R77 local status=success residual={} factors={} live={} width={} work={} peak={} elapsed_ns={}",nodes.len(),fs.len(),fs.iter().map(|f| f.values.len()).sum::<usize>(),cost.width,cost.work,cost.peak,start.elapsed().as_nanos()),
+            Err(e) => println!("R77 local status=refused reason={e} elapsed_ns={}",start.elapsed().as_nanos()),
+        }
+    }
+
+    #[test]
+    #[ignore = "private original QWalk5 fixture; explicitly opt in"]
+    fn qwalk5_native_initializer_and_first_contraction() {
+        let raw = std::fs::read_to_string(std::env::var("RAWMOCS_R77_FIXTURE").unwrap()).unwrap();
+        let pins = std::fs::read_to_string(std::env::var("RAWMOCS_R77_PINS").unwrap()).unwrap();
+        let p = parse_emitted(&raw, 333).unwrap();
+        let mut weights = vec![[one(), one()]; p.n];
+        for line in raw.lines() {
+            let a: Vec<_> = line.split_whitespace().collect();
+            if a.len() == 7 && a[..3] == ["c", "p", "weight"] {
+                let l: i32 = a[3].parse().unwrap();
+                weights[l.unsigned_abs() as usize - 1][usize::from(l > 0)] =
+                    checked((decimal(a[4]).unwrap(), decimal(a[5]).unwrap())).unwrap();
+            }
+        }
+        let d = Control::from(Instant::now() + Duration::from_secs(15));
+        let init = Instant::now();
+        let (fs, nodes, _, cost) = local_frontier_probe::<false, true>(
+            &p, &raw, d, true, true, Some(0)
+        ).unwrap();
+        let init_ns = init.elapsed().as_nanos();
+        let conversion = Instant::now();
+        let mut compact = Vec::new();
+        for l in pins.lines() {
+            let mut fields = l.split_whitespace();
+            let z: usize = fields.next().unwrap().parse().unwrap();
+            let literals = fields.map(|x| x.parse::<i32>().unwrap()).collect::<Vec<_>>();
+            let scope = literals.iter().map(|l| l.unsigned_abs() as usize)
+                .collect::<Scope>().into_iter().collect::<Vec<_>>();
+            assert_eq!(weights[z-1][0],one());
+            let index = literals.iter().filter(|&&l| l > 0)
+                .fold(0, |m, l| m | 1 << scope.binary_search(&(*l as usize)).unwrap());
+            compact.push(UnitExcept{scope,index,value:weights[z-1][1].clone()});
+        }
+        let conversion_ns = conversion.elapsed().as_nanos();
+        assert_eq!(compact.len(), 738);
+        let mut cells = 0;
+        for (f,s) in fs.iter().zip(&compact) {
+            assert_eq!(f.scope,s.scope);
+            for (i,c) in f.values.iter().enumerate() {
+                assert_eq!(c.as_ref().unwrap().clone(),if i==s.index {s.value.clone()} else {one()});
+                cells += 1;
+            }
+        }
+        assert_eq!(cells,29680);
+        let key = |v:usize| {
+            let ids=fs.iter().enumerate().filter_map(|(i,f)|f.scope.contains(&v).then_some(i)).collect::<Vec<_>>();
+            let neighbors=ids.iter().flat_map(|i|fs[*i].scope.iter().copied())
+                .filter(|&u|u!=v).collect::<Scope>();
+            (neighbors.len(),ids.len(),usize::MAX-v)
+        };
+        let pivot = usize::MAX - nodes.iter().map(|&v|key(v)).min().unwrap().2;
+        let owners=fs.iter().enumerate().filter_map(|(i,f)|f.scope.contains(&pivot).then_some(i))
+            .collect::<Vec<_>>();
+        let out=owners.iter().flat_map(|&i|fs[i].scope.iter().copied())
+            .filter(|&v|v!=pivot).collect::<Scope>().into_iter().collect::<Vec<_>>();
+        let typed = owners.iter().filter(|&&i|i<compact.len()).count();
+        let max_width=if nodes.len()>RESIDUAL_CAP{6}else{4};
+        println!("R77 native init nodes={} factors={} helper_slots={} exceptions={} stock_cost_work={} modeled_peak={} live_cells={} init_ns={} descriptor_build_ns={} pivot={} pivot_width={} owners={} typed_owners={} local_eligible={}",
+                 nodes.len(),fs.len(),cells,compact.len(),cost.work,cost.peak,
+                 fs.iter().map(|f|f.values.len()).sum::<usize>(),init_ns,conversion_ns,pivot,out.len(),owners.len(),typed,out.len()<=max_width);
+        if out.len()<=max_width {
+            let expected=local_contract(owners.iter().map(|&i| &fs[i]), &out,pivot,1<<out.len()).unwrap();
+            let bucket=owners.iter().map(|&i| if i<compact.len(){Input::Exceptional(&compact[i])}else{Input::Dense(&fs[i])}).collect::<Vec<_>>();
+            let (actual,visits,exceptional)=contract(&bucket,&out,pivot).unwrap();
+            assert_eq!(actual,expected);
+            println!("R77 actual selected first local bucket exact: output_cells={} visits={} exceptional_products={} typed_owners={}",actual.values.len(),visits,exceptional,typed);
+        }
     }
 }

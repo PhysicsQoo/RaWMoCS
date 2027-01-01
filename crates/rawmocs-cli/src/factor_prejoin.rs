@@ -3006,3 +3006,146 @@ mod deferred_ee_research_tests {
         assert!(deferred_pair(&q).is_none());
     }
 }
+
+#[cfg(all(test, feature = "isolated-and-research"))]
+mod r75_exceptional_factor {
+    use super::*;
+
+    // Research-only representation: the verified full-support AND factor's
+    // default is precisely 1+0i. Ownership/definition checks are external
+    // to this local contraction prototype; never route unchecked input here.
+    struct UnitExcept {
+        scope: Vec<usize>,
+        index: usize,
+        value: R,
+    }
+
+    enum Input<'a> {
+        Dense(&'a Factor<R>),
+        Exceptional(&'a UnitExcept),
+    }
+
+    // Same variable order, per-row multiplication order, checked arithmetic,
+    // absent support, and reduction as the existing local contraction.
+    fn contract(
+        bucket: &[Input<'_>],
+        out: &[usize],
+        pivot: usize,
+    ) -> Result<(Factor<R>, usize, usize), String> {
+        let mut result = Vec::with_capacity(1usize << out.len());
+        let mut visits = 0;
+        let mut exceptional_products = 0;
+        for m in 0..(1usize << out.len()) {
+            let mut pair = [None, None];
+            for (i, pos) in [false, true].into_iter().enumerate() {
+                let mut value = Some(one());
+                for f in bucket {
+                    visits += 1;
+                    let next = match f {
+                        Input::Dense(f) => &f.values[mask(&f.scope, out, m, pivot, pos)],
+                        Input::Exceptional(f) => {
+                            if mask(&f.scope, out, m, pivot, pos) != f.index {
+                                // value originates from checked rmul or 1;
+                                // multiplying an identity is exactly redundant.
+                                continue;
+                            }
+                            exceptional_products += 1;
+                            if let Some(x) = value.take() {
+                                value = Some(rmul(&x, &f.value)?);
+                            }
+                            continue;
+                        }
+                    };
+                    value = match (value, next) {
+                        (Some(a), Some(b)) => Some(rmul(&a, b)?),
+                        _ => None,
+                    };
+                    if value.is_none() {
+                        break;
+                    }
+                }
+                pair[i] = value;
+            }
+            let [a, b] = pair;
+            result.push(radd(a, b)?);
+        }
+        Ok((
+            reduce_axes(Factor { scope: out.to_vec(), values: result }),
+            visits,
+            exceptional_products,
+        ))
+    }
+
+    #[test]
+    #[ignore = "private source-bound fixture; explicitly opt in"]
+    fn real_owned_and_bucket_exact_and_sparse_slots() {
+        let raw = std::fs::read_to_string(std::env::var("RAWMOCS_R75_FIXTURE").unwrap()).unwrap();
+        let pins = std::fs::read_to_string(std::env::var("RAWMOCS_R75_PINS").unwrap()).unwrap();
+        let p = parse_emitted(&raw, 333).unwrap();
+        let scopes = p.clauses.iter().map(|c| c.iter().map(|l| l.unsigned_abs() as usize)
+            .collect::<Scope>().into_iter().collect::<Vec<_>>()).collect::<Vec<_>>();
+        let mut weights = vec![[one(), one()]; p.n];
+        for line in raw.lines() {
+            let a: Vec<_> = line.split_whitespace().collect();
+            if a.len() == 7 && a[..3] == ["c", "p", "weight"] {
+                let l: i32 = a[3].parse().unwrap();
+                weights[l.unsigned_abs() as usize - 1][usize::from(l > 0)] =
+                    checked((decimal(a[4]).unwrap(), decimal(a[5]).unwrap())).unwrap();
+            }
+        }
+        let d = Control::from(Instant::now() + Duration::from_secs(5));
+        let dense = isolated_and_factors(&p, &weights, &scopes, 2*p.n, d).unwrap();
+        assert!(dense.used.iter().all(|&x| x));
+        assert_eq!(dense.factors.len(), 2);
+        let mut lines = pins.lines();
+        let pivot: usize = lines.next().unwrap().split_whitespace().nth(1).unwrap().parse().unwrap();
+        let mut compact = Vec::new();
+        for l in lines {
+            let mut fields = l.split_whitespace();
+            let z: usize = fields.next().unwrap().parse().unwrap();
+            let literals = fields.map(|x| x.parse::<i32>().unwrap()).collect::<Vec<_>>();
+            let scope = literals.iter().map(|l| l.unsigned_abs() as usize)
+                .collect::<Scope>().into_iter().collect::<Vec<_>>();
+            assert_eq!(weights[z-1][0],one());
+            let index = literals.iter().filter(|&&l| l > 0)
+                .fold(0, |m, l| m | 1 << scope.binary_search(&(*l as usize)).unwrap());
+            compact.push(UnitExcept{scope,index,value:weights[z-1][1].clone()});
+        }
+        // Compare the source-derived sparse descriptor with the actual
+        // native recognizer's full dense table, not a synthetic oracle.
+        for (f,s) in dense.factors.iter().zip(&compact) {
+            assert_eq!(f.scope,s.scope);
+            for (i,c) in f.values.iter().enumerate() {
+                assert_eq!(c.as_ref().unwrap().clone(),if i==s.index {s.value.clone()} else {one()});
+            }
+        }
+        let out = compact.iter().flat_map(|f| f.scope.iter().copied())
+            .filter(|&v| v!=pivot).collect::<Scope>().into_iter().collect::<Vec<_>>();
+        let dense_answer=local_contract(dense.factors.iter(), &out,pivot,1<<out.len()).unwrap();
+        let inputs=compact.iter().map(Input::Exceptional).collect::<Vec<_>>();
+        let (answer,visits,products)=contract(&inputs,&out,pivot).unwrap();
+        assert_eq!(answer,dense_answer);
+        assert_eq!(answer.values.len(),256);
+        assert_eq!(dense.work,512);
+        assert_eq!((visits,products),(1024,4));
+        println!("R75 actual local bucket: dense_payload_slots={} compact_exception_payloads={} output_cells={} visits={} exceptional_products={} identity_skips={}",dense.work,compact.len(),answer.values.len(),visits,products,visits-products);
+    }
+
+    #[test]
+    fn mixed_support_numeric_zero_and_signed_weight() {
+        let absent=Factor{scope:vec![1,2],values:vec![None,Some(one()),Some(one()),Some(one())]};
+        let zero=UnitExcept{scope:vec![1,2],index:1,value:(Rational::from(0),Rational::from(0))};
+        let signed=UnitExcept{scope:vec![1,2],index:3,value:(Rational::from(-2),Rational::from(3))};
+        let materialize=|f:&UnitExcept| {
+            let mut values=vec![Some(one());1<<f.scope.len()];
+            values[f.index]=Some(f.value.clone());
+            Factor{scope:f.scope.clone(),values}
+        };
+        let f0=materialize(&zero);let f1=materialize(&signed);
+        let expected=local_contract([&absent,&f0,&f1].into_iter(),&[2],1,2).unwrap();
+        let (actual,_,_)=contract(&[Input::Dense(&absent),Input::Exceptional(&zero),Input::Exceptional(&signed)],&[2],1).unwrap();
+        assert_eq!(actual,expected);
+        assert_eq!(actual.values,[Some((0.into(),0.into())),Some(((-1).into(),3.into()))]);
+        assert_ne!(actual.values[0],None);
+    }
+}

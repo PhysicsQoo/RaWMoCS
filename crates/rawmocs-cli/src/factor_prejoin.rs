@@ -510,6 +510,10 @@ fn local_frontier_diagnostic<const PROFILE: bool, const ADJ: bool>(
         }
     };
     let mut steps = 0usize;
+    #[cfg(all(test, feature = "isolated-and-research", target_os = "linux"))]
+    let r82 = std::env::var_os("RAWMOCS_R82_TRACE").is_some();
+    #[cfg(all(test, feature = "isolated-and-research", target_os = "linux"))]
+    if r82 { r82_memory::sample("entry", steps, None); }
     if p.clauses.len() > 16_000 {
         return Err("source clause cap".into());
     }
@@ -522,6 +526,8 @@ fn local_frontier_diagnostic<const PROFILE: bool, const ADJ: bool>(
                 checked((decimal(a[4])?, decimal(a[5])?))?;
         }
     }
+    #[cfg(all(test, feature = "isolated-and-research", target_os = "linux"))]
+    if r82 { r82_memory::sample("after_weights", steps, None); }
     let scopes: Vec<Vec<usize>> = p
         .clauses
         .iter()
@@ -540,6 +546,8 @@ fn local_frontier_diagnostic<const PROFILE: bool, const ADJ: bool>(
     if initial > LIVE {
         return Err("initial cells cap".into());
     }
+    #[cfg(all(test, feature = "isolated-and-research", target_os = "linux"))]
+    if r82 { r82_memory::sample("after_scopes", steps, None); }
     let mut fs = Vec::new();
     let mut scalar = Some(one());
     let insert =
@@ -559,6 +567,8 @@ fn local_frontier_diagnostic<const PROFILE: bool, const ADJ: bool>(
         factors: isolated,
         work: fold_work,
     } = isolated_and_factors(p, &weights, &scopes, initial, d)?;
+    #[cfg(all(test, feature = "isolated-and-research", target_os = "linux"))]
+    if r82 { r82_memory::sample("after_isolated_lower", steps, None); }
     #[cfg(feature = "isolated-and-research")]
     if diagnostics.legacy_stderr {
         eprintln!(
@@ -570,6 +580,8 @@ fn local_frontier_diagnostic<const PROFILE: bool, const ADJ: bool>(
     for f in isolated {
         insert(&mut fs, &mut scalar, f)?;
     }
+    #[cfg(all(test, feature = "isolated-and-research", target_os = "linux"))]
+    if r82 { r82_memory::sample("after_isolated_insert", steps, Some(r82_memory::vec_bytes(fs.iter()))); }
     let clauses = p.clauses.iter().zip(scopes);
     #[cfg(feature = "isolated-and-research")]
     let clauses = clauses
@@ -589,6 +601,8 @@ fn local_frontier_diagnostic<const PROFILE: bool, const ADJ: bool>(
             .collect();
         insert(&mut fs, &mut scalar, Factor { scope, values })?;
     }
+    #[cfg(all(test, feature = "isolated-and-research", target_os = "linux"))]
+    if r82 { r82_memory::sample("after_clauses", steps, Some(r82_memory::vec_bytes(fs.iter()))); }
     for (i, [a, b]) in weights.into_iter().enumerate() {
         #[cfg(feature = "isolated-and-research")]
         if gone[i + 1] {
@@ -603,6 +617,8 @@ fn local_frontier_diagnostic<const PROFILE: bool, const ADJ: bool>(
             },
         )?;
     }
+    #[cfg(all(test, feature = "isolated-and-research", target_os = "linux"))]
+    if r82 { r82_memory::sample("after_weights_insert", steps, Some(r82_memory::vec_bytes(fs.iter()))); }
     tick(&mut phase, &mut times[0]);
     let indexed_nodes = 1..=p.n;
     #[cfg(feature = "isolated-and-research")]
@@ -677,6 +693,8 @@ fn local_frontier_diagnostic<const PROFILE: bool, const ADJ: bool>(
         println!("R81 local initializer n={} clauses={} initial_raw_slots={} fold_slots={} admission_seed={} actual_table_slots={}", p.n,p.clauses.len(),initial,fold_work,cost.peak,live);
         Some((live,live,None::<usize>))
     } else { None };
+    #[cfg(all(test, feature = "isolated-and-research", target_os = "linux"))]
+    if r82 { r82_memory::sample("after_indexes", steps, Some(r82_memory::vec_bytes(tables.values()))); }
     let mut local_width = 4;
     tick(&mut phase, &mut times[1]);
     while !nodes.is_empty() {
@@ -793,6 +811,8 @@ fn local_frontier_diagnostic<const PROFILE: bool, const ADJ: bool>(
             Some(result) => result,
             None => (local_contract(bucket.iter(), &out, v, size)?, None),
         };
+        #[cfg(all(test, feature = "isolated-and-research", target_os = "linux"))]
+        if r82 { r82_memory::sample("contract_output_live", steps, None); }
         tick(&mut phase, &mut times[4]);
         if f.scope.is_empty() {
             scalar = match folded {
@@ -820,6 +840,8 @@ fn local_frontier_diagnostic<const PROFILE: bool, const ADJ: bool>(
                 }
             }
         }
+        #[cfg(all(test, feature = "isolated-and-research", target_os = "linux"))]
+        if r82 { r82_memory::sample("before_bucket_drop", steps, None); }
         steps += 1;
         tick(&mut phase, &mut times[5]);
     }
@@ -835,6 +857,8 @@ fn local_frontier_diagnostic<const PROFILE: bool, const ADJ: bool>(
         assert_eq!(cost.peak,(initial+fold_work).max(modeled_contract_peak));
         println!("R81 local lifetime steps={} max_table_slots={} max_live_plus_2output={} step={:?} final_live={} original_cost_peak={} seed_dominates={}",steps,table_peak,modeled_contract_peak,step,live,cost.peak,initial+fold_work>=modeled_contract_peak);
     }
+    #[cfg(all(test, feature = "isolated-and-research", target_os = "linux"))]
+    if r82 { r82_memory::sample("final_tables", steps, Some(r82_memory::vec_bytes(tables.values()))); }
     if step_cap.is_none() && nodes.len() > RESIDUAL_CAP {
         return Err("residual variable cap".into());
     }
@@ -3559,5 +3583,47 @@ mod r81_local_peak_attribution {
         assert_eq!(nodes.len(),36);
         assert_eq!(cost.peak,104524);
         assert_eq!(fs.iter().map(|f|f.values.len()).sum::<usize>(),29826);
+    }
+}
+
+#[cfg(all(test, feature = "isolated-and-research", target_os = "linux"))]
+mod r82_memory {
+    use super::*;
+    // Vec capacity measures inline element storage, not heap allocations
+    // owned by Rational/GMP; Linux smaps reports process-wide resident bytes.
+    pub(super) fn vec_bytes<'a>(fs: impl Iterator<Item = &'a Factor<R>>) -> usize {
+        fs.map(|f| f.values.capacity() * std::mem::size_of::<Cell<R>>()
+            + f.scope.capacity() * std::mem::size_of::<usize>()).sum()
+    }
+    fn kib(s: &str, field: &str) -> u64 {
+        s.lines().find_map(|line| line.strip_prefix(field))
+            .and_then(|v| v.split_whitespace().next()).unwrap().parse().unwrap()
+    }
+    pub(super) fn sample(phase: &str, step: usize, bytes: Option<usize>) {
+        if std::env::var_os("RAWMOCS_R82_TRACE").is_none() { return; }
+        let smaps = std::fs::read_to_string("/proc/self/smaps_rollup").unwrap();
+        let status = std::fs::read_to_string("/proc/self/status").unwrap();
+        println!("R82MEM,{phase},{step},{},{},{},{},{}",
+            kib(&smaps,"Rss:"),kib(&smaps,"Private_Dirty:"),
+            kib(&status,"VmHWM:"),bytes.unwrap_or(0),std::mem::size_of::<Cell<R>>());
+    }
+    #[test]
+    #[ignore = "private exact fixture; Linux read-only process memory sampling"]
+    fn qwalk_actual_local_memory_phases() {
+        sample("test_start",0,None);
+        let raw=std::fs::read_to_string(std::env::var("RAWMOCS_R78_FIXTURE").unwrap()).unwrap();
+        let p=parse_emitted(&raw,333).unwrap();
+        sample("parsed",0,None);
+        let mut diagnostic=SolveDiagnostics::legacy();
+        let (fs,nodes,_,cost)=local_frontier_diagnostic::<false,true>(&p,&raw,
+            Control::from(Instant::now()+Duration::from_secs(15)),
+            LocalPolicy{incremental:true,widen:true,step_cap:None,stop_at_bit_cap:false},
+            &mut diagnostic).unwrap();
+        assert_eq!(nodes.len(),36);
+        assert_eq!(cost.peak,104524);
+        assert_eq!(fs.iter().map(|f|f.values.len()).sum::<usize>(),29826);
+        sample("returned",55,Some(vec_bytes(fs.iter())));
+        drop(fs);
+        sample("dropped",55,None);
     }
 }

@@ -3006,3 +3006,315 @@ mod deferred_ee_research_tests {
         assert!(deferred_pair(&q).is_none());
     }
 }
+
+// Every input slot is linear. Degree equality checks closure, including empty buckets.
+#[cfg(test)]
+fn ledger(
+    scopes: Vec<Vec<usize>>,
+    mut nodes: Scope,
+    trace: &[(usize, Vec<usize>)],
+    retained: usize,
+    d: Control<'_>,
+) -> Result<Plan, String> {
+    d.check("certificate entry deadline")?;
+    if nodes.len() > RESIDUAL_CAP {
+        return Err("plan mask cap".into());
+    }
+    let mut degree = BTreeMap::<usize, usize>::new();
+    let mut slots = Vec::new();
+    let mut live = 0usize;
+    for s in scopes {
+        d.check("certificate scope deadline")?;
+        if s.len() > WIDTH || !s.windows(2).all(|w| w[0] < w[1]) {
+            return Err("scope".into());
+        }
+        for &u in &s {
+            if u == 0 || !nodes.contains(&u) {
+                return Err("domain".into());
+            }
+            *degree.entry(u).or_default() += 1;
+        }
+        live += 1 << s.len();
+        if live > LIVE {
+            return Err("initial size".into());
+        }
+        slots.push(Some(s));
+    }
+    let extra = retained.checked_add(live).ok_or("trace budget")?;
+    let initial_peak = live.checked_add(extra).ok_or("trace budget")?;
+    if initial_peak > LIVE {
+        return Err("trace budget".into());
+    }
+    let mut cost = Cost {
+        peak: initial_peak,
+        ..Cost::default()
+    };
+    let mut ops = Vec::new();
+    for (v, ids) in trace {
+        d.check("certificate operation deadline")?;
+        let pivot = (*v != 0).then_some(*v);
+        if let Some(u) = pivot {
+            if !nodes.remove(&u) || ids.len() != degree.get(&u).copied().unwrap_or(0) {
+                return Err("closure".into());
+            }
+        } else if ids.len() != 2 {
+            return Err("join arity".into());
+        }
+        let mut union = Scope::new();
+        let mut release = 0;
+        for (offset, &id) in ids.iter().enumerate() {
+            if offset % 64 == 0 {
+                d.check("certificate bucket deadline")?;
+            }
+            let s = slots
+                .get_mut(id)
+                .and_then(Option::take)
+                .ok_or("dead slot")?;
+            if pivot.is_some() && !s.contains(v) {
+                return Err("wrong owner".into());
+            }
+            release += 1 << s.len();
+            for u in s {
+                *degree.get_mut(&u).expect("live") -= 1;
+                if u != *v {
+                    union.insert(u);
+                }
+            }
+            if union.len() > WIDTH {
+                return Err("width".into());
+            }
+        }
+        let size = 1 << union.len();
+        cost.width = cost.width.max(union.len());
+        cost.peak = cost.peak.max(live + size + extra);
+        if pivot.is_some() {
+            let added = 2usize.checked_mul(size).and_then(|n| n.checked_mul(ids.len())).ok_or("trace budget")?;
+            cost.work = cost.work.checked_add(added).ok_or("trace budget")?;
+        } else {
+            cost.work += 2 * size;
+            cost.joins += 1
+        }
+        if cost.peak > LIVE || cost.work > WORK {
+            return Err("trace budget".into());
+        }
+        live = live + size - release;
+        let out: Vec<_> = union.into_iter().collect();
+        for &u in &out {
+            *degree.entry(u).or_default() += 1;
+        }
+        ops.push(Op {
+            ids: ids.clone(),
+            dst: slots.len(),
+            out: out.clone(),
+            pivot,
+        });
+        slots.push(Some(out));
+    }
+    if !nodes.is_empty() || slots.iter().flatten().any(|s| !s.is_empty()) {
+        return Err("incomplete".into());
+    }
+    d.check("certificate final deadline")?;
+    Ok(Plan { ops, cost, extra })
+}
+
+#[cfg(test)]
+fn verified_zero_cut(
+    fs: &[Factor<R>],
+    nodes: &Scope,
+    scalar: &Cell<R>,
+    local: &Cost,
+    trace: &[(usize, Vec<usize>)],
+    d: Control<'_>,
+) -> Result<Selected, String> {
+    d.check("certificate verify deadline")?;
+    let retained = fs.iter().map(|f| f.values.len()).sum::<usize>();
+    let (f, _) = restrict(fs, scalar, &[], 0)?;
+    d.check("certificate restriction deadline")?;
+    let p = ledger(
+        f.into_iter().map(|f| f.scope).collect(),
+        nodes.clone(),
+        trace,
+        retained,
+        d,
+    )?;
+    let mut c = local.clone();
+    c.work += p.cost.work + retained;
+    c.peak = c.peak.max(p.cost.peak);
+    c.width = c.width.max(p.cost.width);
+    c.joins += p.cost.joins;
+    if c.work > WORK || c.peak > LIVE {
+        return Err("combined budget".into());
+    }
+    d.check("certificate verify final deadline")?;
+    Ok((vec![], vec![p], c))
+}
+#[test]
+fn ce8_mutations() {
+    let check = |s: &[(usize, Vec<usize>)]| {
+        ledger(vec![vec![1], vec![1, 2], vec![2]], [1, 2, 3].into(), s, 8, ce8_control())
+    };
+    let ok = [(1, vec![0, 1]), (2, vec![2, 3]), (3, vec![])];
+    assert_eq!(check(&ok).unwrap().cost.work, 12);
+    for bad in [
+        vec![0],
+        vec![0, 0],
+        vec![0, 2],
+        vec![0, 3],
+        vec![0, usize::MAX],
+    ] {
+        let mut a = ok.clone();
+        a[0].1 = bad;
+        assert!(check(&a).is_err())
+    }
+    assert!(check(&ok[..2]).is_err());
+    let mut a = ok.clone();
+    a[2].0 = 2;
+    assert!(check(&a).is_err());
+    assert!(check(&[(0, vec![0, 1]), (1, vec![3]), (2, vec![2, 4]), (3, vec![])]).is_ok());
+    assert!(check(&[(0, vec![0]), (1, vec![1, 3]), (2, vec![2, 4]), (3, vec![])]).is_err());
+    assert!(ledger(vec![(1..=20).collect()], (1..=20).collect(), &[], 1, ce8_control()).is_err());
+}
+
+#[test]
+fn ce8_all_small_primal_graphs() {
+    // All 1024 labelled graphs on five variables, including isolated nodes.
+    for mask in 0..1024 {
+        let mut fs = Vec::new();
+        let mut k = 0;
+        for i in 1..=5 {
+            for j in i + 1..=5 {
+                if (mask >> k) & 1 == 1 {
+                    fs.push(Factor {
+                        scope: vec![i, j],
+                        values: vec![None, Some(one()), Some(one()), Some(one())],
+                    });
+                }
+                k += 1;
+            }
+        }
+        let nodes = (1..=5).collect();
+        let scalar = Some(one());
+        let local = Cost::default();
+        let reference = choose(
+            &fs,
+            &nodes,
+            &scalar,
+            &local,
+            (Instant::now() + Duration::from_secs(5)).into(),
+        )
+        .unwrap();
+        assert!(reference.0.is_empty());
+        let trace: Vec<_> = reference.1[0]
+            .ops
+            .iter()
+            .map(|o| (o.pivot.unwrap_or(0), o.ids.clone()))
+            .collect();
+        assert_eq!(
+            reference,
+            verified_zero_cut(&fs, &nodes, &scalar, &local, &trace, ce8_control()).unwrap()
+        );
+    }
+}
+
+#[test]
+fn ce8_product_boundary_rejects_oversize_residual() {
+    // Independent verification must not accept a certificate outside the
+    // existing plan mask cap even when the trace has zero arithmetic work.
+    let nodes: Scope = (1..=RESIDUAL_CAP + 1).collect();
+    let trace: Vec<_> = nodes.iter().map(|&v| (v, vec![])).collect();
+    assert!(ledger(vec![], nodes, &trace, 0, ce8_control()).is_err());
+}
+#[test]
+fn ce8_product_boundary_checks_initial_peak_without_ops() {
+    // An empty plan must not bypass the same peak policy as nonempty plans.
+    assert!(ledger(vec![], Scope::new(), &[], LIVE + 1, ce8_control()).is_err());
+}
+
+
+#[cfg(test)]
+fn ce8_control() -> Control<'static> {
+    (Instant::now() + Duration::from_secs(5)).into()
+}
+
+#[test]
+fn ce8_expired_certificate_rejected_even_empty() {
+    let expired: Control<'_> = Instant::now().into();
+    let err = ledger(vec![], Scope::new(), &[], 0, expired).unwrap_err();
+    assert!(err.contains("deadline"), "{err}");
+}
+
+#[test]
+fn ce8_cancelled_certificate_rejected_even_empty() {
+    let token = crate::CancellationToken::new();
+    token.cancel();
+    let d = Control { deadline: Instant::now() + Duration::from_secs(5), token: Some(&token) };
+    assert_eq!(ledger(vec![], Scope::new(), &[], 0, d).unwrap_err(), "solver cancelled");
+}
+
+
+// Research seam only: a rejected trace may fall back to the stock planner,
+// but only under the original absolute deadline and cancellation token.
+#[cfg(test)]
+fn ce8_verified_or_choose(
+    fs: &[Factor<R>], nodes: &Scope, scalar: &Cell<R>, local: &Cost,
+    trace: &[(usize, Vec<usize>)], d: Control<'_>,
+) -> Result<(Selected, bool), String> {
+    match verified_zero_cut(fs, nodes, scalar, local, trace, d) {
+        Ok(selected) => Ok((selected, true)),
+        Err(_) => {
+            d.check("certificate fallback deadline")?;
+            Ok((choose(fs, nodes, scalar, local, d)?, false))
+        }
+    }
+}
+
+#[test]
+fn ce8_cancel_during_operation_stops_without_fallback() {
+    let token = crate::CancellationToken::new();
+    let (reached_tx, reached_rx) = std::sync::mpsc::channel();
+    let (resume_tx, resume_rx) = std::sync::mpsc::sync_channel(0);
+    *token.checkpoint_probe.lock().unwrap() = Some(crate::CheckpointProbe {
+        reason: "certificate operation deadline", reached: reached_tx, resume: resume_rx,
+    });
+    let fs = vec![Factor { scope: vec![1], values: vec![Some(one()), Some((Rational::from(2), Rational::from(1)))] }];
+    let nodes: Scope = [1].into();
+    let scalar = Some(one());
+    let local = Cost::default();
+    let d = Control { deadline: Instant::now() + Duration::from_secs(10), token: Some(&token) };
+    let result = std::thread::scope(|scope| {
+        let worker = scope.spawn(|| ce8_verified_or_choose(&fs, &nodes, &scalar, &local, &[(1, vec![0])], d));
+        reached_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        token.cancel();
+        resume_tx.send(()).unwrap();
+        worker.join().unwrap()
+    });
+    assert_eq!(result.unwrap_err(), "solver cancelled");
+    assert!(token.checkpoint_probe.lock().unwrap().is_none());
+}
+
+#[test]
+fn ce8_wrong_trace_fallback_recomputes_original_complex_count() {
+    let fs = vec![Factor { scope: vec![1, 2], values: vec![None, Some(one()), Some((Rational::from(3), Rational::from(-2))), Some(one())] }];
+    let nodes: Scope = [1,2].into();
+    let scalar = Some(one());
+    let local = Cost::default();
+    let d = ce8_control();
+    let reference = choose(&fs, &nodes, &scalar, &local, d).unwrap();
+    assert!(reference.0.is_empty());
+    let trace: Vec<_> = reference.1[0].ops.iter().map(|o|(o.pivot.unwrap_or(0),o.ids.clone())).collect();
+    let (correct, reused) = ce8_verified_or_choose(&fs, &nodes, &scalar, &local, &trace, d).unwrap();
+    assert!(reused);
+    assert_eq!(correct, reference);
+    let (fallback, reused) = ce8_verified_or_choose(&fs, &nodes, &scalar, &local, &[(1, vec![999])], d).unwrap();
+    assert!(!reused);
+    assert_eq!(fallback, reference);
+    for p in [correct.1, fallback.1] {
+        let (f, a) = restrict(&fs, &scalar, &[], 0).unwrap();
+        let value = execute(f, a, &p[0], 100, d).unwrap().unwrap();
+        assert_eq!(value.re, 5);
+        assert_eq!(value.im, -2);
+    }
+    let expired: Control<'_> = Instant::now().into();
+    let err = ce8_verified_or_choose(&fs, &nodes, &scalar, &local, &[(1, vec![999])], expired).unwrap_err();
+    assert!(err.contains("deadline"), "{err}");
+}

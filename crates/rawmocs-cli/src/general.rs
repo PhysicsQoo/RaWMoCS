@@ -234,16 +234,24 @@ fn assign(clauses: &[Clause], lit: i32) -> Vec<Clause> {
         .map(|c| c.iter().copied().filter(|&x| x != -lit).collect())
         .collect()
 }
+// Engine::enter normalizes every clause: unique literals, no tautologies.
+// Both assignments and indexed closure preserve that invariant. At most
+// one literal of this variable occurs; absent clauses need no inner retain.
 // Stable compaction preserves the clause and literal order of assign.
-fn assign_inplace(clauses: &mut Vec<Clause>, lit: i32) {
+fn assign_inplace(clauses: &mut Vec<Clause>, lit: i32) -> bool {
+    let mut has_empty = false;
+    let var = lit.unsigned_abs();
     clauses.retain_mut(|c| {
-        if c.contains(&lit) {
-            false
-        } else {
-            c.retain(|&x| x != -lit);
-            true
+        if let Some(i) = c.iter().position(|x| x.unsigned_abs() == var) {
+            if c[i] == lit {
+                return false;
+            }
+            c.remove(i);
         }
+        has_empty |= c.is_empty();
+        true
     });
+    has_empty
 }
 struct Closure {
     clauses: Vec<Clause>,
@@ -422,9 +430,13 @@ impl Engine<'_> {
         let mut remaining = scope;
         let mut prefix = C::one(self.bits);
         let mut scanned = 0;
+        // normalize sorts clauses lexicographically, so any initial empty
+        // clause is first. Stable compaction may move empty clauses away from
+        // the front; assignment reports their presence without another scan.
+        let mut has_empty = residual.first().is_some_and(Vec::is_empty);
         loop {
             self.check()?;
-            if residual.iter().any(Vec::is_empty) {
+            if has_empty {
                 return self.save(key, Outcome::unsat(self.bits)).map(Step::Done);
             }
             let Some(lit) = residual.iter().find(|c| c.len() == 1).map(|c| c[0]) else {
@@ -451,7 +463,7 @@ impl Engine<'_> {
             let v = lit.unsigned_abs() as usize;
             prefix = prefix.mul(self.weight(v, lit > 0), self.bits);
             remaining.retain(|&x| x != v);
-            assign_inplace(&mut residual, lit);
+            has_empty = assign_inplace(&mut residual, lit);
         }
         // Every residual literal belongs to remaining. The scratch arrays
         // never escape enter into a continuation frame. Reset only live scope.
@@ -997,6 +1009,24 @@ mod tests {
 
     #[test]
     fn stable_compaction_matches_copying_assignment() {
+        // Duplicates and opposite signs are stripped before compaction.
+        // The same input also exercises an absent, satisfied and falsified
+        // variable, and a pre-existing empty clause.
+        let normalized = normalize(vec![
+            vec![2, -2, 3],
+            vec![-2, -2, 4],
+            vec![2, 3],
+            vec![-4, 3],
+            vec![],
+        ]);
+        let mut once = normalized.clone();
+        assert!(assign_inplace(&mut once, 2));
+        assert_eq!(once, assign(&normalized, 2));
+        assert_eq!(once, vec![vec![], vec![-4, 3], vec![4]]);
+        let mut nonfront = normalize(vec![vec![-3], vec![-2]]);
+        assert!(assign_inplace(&mut nonfront, 2));
+        assert_eq!(nonfront, vec![vec![-3], vec![]]);
+        assert!(normalize(vec![vec![1], vec![]]).first().is_some_and(Vec::is_empty));
         let mut seed = 1729_u32;
         for _ in 0..1024 {
             let mut clauses = Vec::new();
@@ -1014,8 +1044,10 @@ mod tests {
             let clauses = normalize(clauses);
             for lit in (-6..=6).filter(|&v| v != 0) {
                 let mut candidate = clauses.clone();
-                assign_inplace(&mut candidate, lit);
-                assert_eq!(candidate, assign(&clauses, lit));
+                let has_empty = assign_inplace(&mut candidate, lit);
+                let expected = assign(&clauses, lit);
+                assert_eq!(has_empty, expected.iter().any(Vec::is_empty));
+                assert_eq!(candidate, expected);
             }
         }
     }

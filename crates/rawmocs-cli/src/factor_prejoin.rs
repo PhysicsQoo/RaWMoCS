@@ -3553,3 +3553,33 @@ fn ce12_crossweight_authentic_g03_rebuild_and_verify() {
     let (out,used)=ce12_rebind_fixture(&scaled,100,&c,ce8_control()).unwrap();assert!(!used&&out.sat);assert_eq!(out.count.re,-64);assert_eq!(out.count.im,-32);
     println!("CE12 invalid-certificate and changed-precision fallback exact");
 }
+
+// Research-only: actual QuPRS native parameter-pair generated independently.
+#[test]
+fn ce13_quprs_parameter_pair_rebuild_and_verify() {
+    let dir=std::path::PathBuf::from(std::env::var("CE13_FIXTURE_DIR").unwrap());
+    let a=std::fs::read_to_string(dir.join("variant1.cnf")).unwrap();
+    let b=std::fs::read_to_string(dir.join("variant2.cnf")).unwrap();
+    let bits=333;
+    assert_ne!(a,b);
+    assert_eq!(ce12_fixture_skeleton(&a),ce12_fixture_skeleton(&b));
+    let t=Instant::now();
+    let c=ce9_capture(&a,bits,ce8_control()).unwrap();
+    let capture=u128::from(t.elapsed().as_nanos());
+    let t=Instant::now();
+    let (out,used)=ce12_rebind_fixture(&b,bits,&c,ce8_control()).unwrap();
+    let reuse=t.elapsed().as_nanos();
+    let t=Instant::now();
+    let p=parse_emitted(&b,bits).unwrap();
+    let stock=solve(&p,&b,bits).unwrap();
+    let stock_ns=t.elapsed().as_nanos();
+    println!("CE13 ops={} capture_ns={} repeat_ns={} stock_ns={} reuse={} sat={} re={} im={} exact_stock={}",c.trace.len(),capture,reuse,stock_ns,used,out.sat,out.count.re,out.count.im,out.count.re==stock.count.re&&out.count.im==stock.count.im);
+    assert!(out.sat&&stock.sat);
+    assert_eq!(out.count.re,stock.count.re);
+    assert_eq!(out.count.im,stock.count.im);
+    let mut bad=Ce9Certificate{binding:c.binding.clone(),trace:c.trace.clone()};bad.trace[0].1=vec![usize::MAX];
+    let (fallback,using_bad)=ce12_rebind_fixture(&b,bits,&bad,ce8_control()).unwrap();
+    assert!(!using_bad&&fallback.sat);
+    assert_eq!(fallback.count.re,stock.count.re);assert_eq!(fallback.count.im,stock.count.im);
+    println!("CE13 invalid current op correctly rejected; fresh fallback exact");
+}

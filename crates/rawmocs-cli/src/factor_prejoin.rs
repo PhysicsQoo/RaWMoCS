@@ -3454,3 +3454,73 @@ mod r79_compact_first_consumer {
         println!("R79 earliest typed initial-only op step={} ids={:?} pivot={:?} width={} typed={} dense_mpfr_cells={} compact_mpfr_cells={} exact_out={} dense_convert_ns={} compact_convert_ns={} dense_consume_ns={} compact_consume_ns={}",step,op.ids,op.pivot,op.out.len(),ntyped,dense_cells,typed_cells,a.len(),dense_ns,compact_ns,a_ns,b_ns);
     }
 }
+
+#[cfg(all(test, feature = "isolated-and-research"))]
+mod r80_initial_typed_lifetime {
+    use super::*;
+    #[test]
+    #[ignore = "private QWalk5 fixture; explicit opt-in"]
+    fn qwalk_initial_typed_lifetime_peak_bound() {
+        let raw=std::fs::read_to_string(std::env::var("RAWMOCS_R78_FIXTURE").unwrap()).unwrap();
+        let bits=333;
+        let p=parse_emitted(&raw,bits).unwrap();
+        let d=Control::from(Instant::now()+Duration::from_secs(15));
+        let mut diagnostics=SolveDiagnostics::legacy();
+        let (fs,nodes,scalar,local)=local_frontier_diagnostic::<false,true>(&p,&raw,d,LocalPolicy{incremental:true,widen:true,step_cap:None,stop_at_bit_cap:false},&mut diagnostics).unwrap();
+        let (cuts,plans,chosen)=choose(&fs,&nodes,&scalar,&local,d).unwrap();
+        assert!(cuts.is_empty() && plans.len()==1);
+        let (fs,_)=restrict(&fs,&scalar,&cuts,0).unwrap();
+        let plan=&plans[0];
+        // Counts model table slots, not actual MPFR allocations/RSS.
+        // Each typed initial factor has one payload, plus one global shared
+        // identity. Intermediate output sizes and original extra remain dense.
+        let mut slots = BTreeMap::<usize,(usize,usize)>::new();
+        let mut typed=0;
+        for (i,f) in fs.iter().enumerate() {
+            let n=f.values.len();
+            let is_typed=f.values.iter().all(Option::is_some)
+                && f.values.iter().filter(|c|c.as_ref().is_some_and(|(a,b)|*a!=1||*b!=0)).count()==1;
+            if is_typed {typed+=1;}
+            slots.insert(i,(n,if is_typed {n-1}else{0}));
+        }
+        let mut live:usize=slots.values().map(|x|x.0).sum();
+        let mut saved:usize=slots.values().map(|x|x.1).sum();
+        let initial_saved=saved;
+        let mut dense_peak=live+plan.extra;
+        let mut compact_peak=live+plan.extra-saved+1;
+        let mut dense_step=None;
+        let mut compact_step=None;
+        let mut saved_at_dense_peak=saved;
+        let mut last_typed=None;
+        let mut area:u128=0;
+        let mut trace=Vec::new();
+        for (step,op) in plan.ops.iter().enumerate() {
+            deadline(d).unwrap();
+            let output=1usize<<op.out.len();
+            let dense=live+output+plan.extra;
+            let compact=dense-saved+1; // shared unit charged even after last typed factor
+            if dense>dense_peak {dense_peak=dense;dense_step=Some(step);saved_at_dense_peak=saved;}
+            if compact>compact_peak {compact_peak=compact;compact_step=Some(step);}
+            area+=saved as u128;
+            trace.push((step,dense,compact,saved));
+            for i in &op.ids {
+                let (n,s)=slots.remove(i).expect("duplicate/nonexistent live owner");
+                live-=n; saved-=s;
+                if s>0 {last_typed=Some(step);}
+            }
+            assert!(slots.insert(op.dst,(output,0)).is_none());
+            live+=output;
+        }
+        assert_eq!(dense_peak,plan.cost.peak);
+        assert_eq!(saved,0);
+        assert_eq!(dense_peak.max(local.peak),chosen.peak);
+        assert_eq!(initial_saved,28917);
+        let dense_combined=dense_peak.max(local.peak);
+        let compact_combined=compact_peak.max(local.peak);
+        println!("R80 typed_initial={} initial_saved={} extra={} local_peak={} plan_ops={} dense_peak={} dense_step={:?} ideal_compact_peak={} compact_step={:?} saved_at_dense_peak={} last_typed_step={:?} slot_step_area={} dense_combined={} ideal_compact_combined={} recycle_cap={}",typed,initial_saved,plan.extra,local.peak,plan.ops.len(),dense_peak,dense_step,compact_peak,compact_step,saved_at_dense_peak,last_typed,area,dense_combined,compact_combined,32_768.min(LIVE.saturating_sub(plan.cost.peak)));
+        let path=std::env::var("RAWMOCS_R80_TRACE").unwrap();
+        let mut rows=String::from("step,dense_slots,ideal_compact_slots,initial_typed_slots_saved\n");
+        for (i,a,b,s) in trace {rows.push_str(&format!("{i},{a},{b},{s}\n"));}
+        std::fs::write(path,rows).unwrap();
+    }
+}

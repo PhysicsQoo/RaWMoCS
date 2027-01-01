@@ -672,6 +672,11 @@ fn local_frontier_diagnostic<const PROFILE: bool, const ADJ: bool>(
             }
         })
         .collect();
+    #[cfg(all(test, feature = "isolated-and-research"))]
+    let mut r81 = if std::env::var_os("RAWMOCS_R81_TRACE").is_some() {
+        println!("R81 local initializer n={} clauses={} initial_raw_slots={} fold_slots={} admission_seed={} actual_table_slots={}", p.n,p.clauses.len(),initial,fold_work,cost.peak,live);
+        Some((live,live,None::<usize>))
+    } else { None };
     let mut local_width = 4;
     tick(&mut phase, &mut times[1]);
     while !nodes.is_empty() {
@@ -702,6 +707,14 @@ fn local_frontier_diagnostic<const PROFILE: bool, const ADJ: bool>(
         }
         let out: Vec<_> = nb.iter().copied().collect();
         let size = 1usize << out.len();
+        #[cfg(all(test, feature = "isolated-and-research"))]
+        if let Some((table_peak, modeled_contract_peak, step)) = &mut r81 {
+            *table_peak=(*table_peak).max(live);
+            if live+2*size > *modeled_contract_peak {
+                *modeled_contract_peak=live+2*size;
+                *step=Some(steps);
+            }
+        }
         let mut proposed = cost.clone();
         proposed.work += 2 * size * owners[v].len();
         proposed.peak = proposed.peak.max(live + 2 * size);
@@ -815,6 +828,12 @@ fn local_frontier_diagnostic<const PROFILE: bool, const ADJ: bool>(
         if diagnostics.legacy_stderr {
             eprintln!("LOCAL_PROFILE_NS init={} index={} select={} detach={} contract={} reinsert={} steps={} remaining={} work={} peak={}",times[0],times[1],times[2],times[3],times[4],times[5],steps,nodes.len(),cost.work,cost.peak);
         }
+    }
+    #[cfg(all(test, feature = "isolated-and-research"))]
+    if let Some((table_peak, modeled_contract_peak, step)) = r81 {
+        let table_peak=table_peak.max(live);
+        assert_eq!(cost.peak,(initial+fold_work).max(modeled_contract_peak));
+        println!("R81 local lifetime steps={} max_table_slots={} max_live_plus_2output={} step={:?} final_live={} original_cost_peak={} seed_dominates={}",steps,table_peak,modeled_contract_peak,step,live,cost.peak,initial+fold_work>=modeled_contract_peak);
     }
     if step_cap.is_none() && nodes.len() > RESIDUAL_CAP {
         return Err("residual variable cap".into());
@@ -3522,5 +3541,23 @@ mod r80_initial_typed_lifetime {
         let mut rows=String::from("step,dense_slots,ideal_compact_slots,initial_typed_slots_saved\n");
         for (i,a,b,s) in trace {rows.push_str(&format!("{i},{a},{b},{s}\n"));}
         std::fs::write(path,rows).unwrap();
+    }
+}
+
+
+#[cfg(all(test, feature = "isolated-and-research"))]
+mod r81_local_peak_attribution {
+    use super::*;
+    #[test]
+    #[ignore = "private exact fixture; explicitly opt in"]
+    fn qwalk_local_peak_admission_seed_vs_table_lifetime() {
+        let raw=std::fs::read_to_string(std::env::var("RAWMOCS_R78_FIXTURE").unwrap()).unwrap();
+        let p=parse_emitted(&raw,333).unwrap();
+        let d=Control::from(Instant::now()+Duration::from_secs(15));
+        let mut diagnostic=SolveDiagnostics::legacy();
+        let (fs,nodes,_,cost)=local_frontier_diagnostic::<false,true>(&p,&raw,d,LocalPolicy{incremental:true,widen:true,step_cap:None,stop_at_bit_cap:false},&mut diagnostic).unwrap();
+        assert_eq!(nodes.len(),36);
+        assert_eq!(cost.peak,104524);
+        assert_eq!(fs.iter().map(|f|f.values.len()).sum::<usize>(),29826);
     }
 }

@@ -243,14 +243,23 @@ fn rscalar(s: Cell<R>, f: Cell<R>) -> Result<Cell<R>, String> {
         _ => Ok(None),
     }
 }
-fn mask(scope: &[usize], out: &[usize], m: usize, pivot: usize, positive: bool) -> usize {
-    scope.iter().enumerate().fold(0, |a, (j, u)| {
-        let set = if *u == pivot {
-            positive
+// Local width is at most six. Use a compact map from factor bits to the
+// output assignment plus one pivot bit, built once rather than binary
+// searching sorted scopes for every branch of every table entry.
+fn local_projection(scope: &[usize], out: &[usize], pivot: usize) -> [u8; 7] {
+    let mut positions = [0; 7];
+    for (j, u) in scope.iter().enumerate() {
+        positions[j] = if *u == pivot {
+            out.len() as u8
         } else {
-            m & (1 << out.binary_search(u).expect("scope subset")) != 0
+            out.binary_search(u).expect("scope subset") as u8
         };
-        a | (usize::from(set) << j)
+    }
+    positions
+}
+fn local_index(positions: &[u8], assignment: usize) -> usize {
+    positions.iter().enumerate().fold(0, |a, (j, &src)| {
+        a | (((assignment >> src) & 1) << j)
     })
 }
 type Local = (Vec<Factor<R>>, Scope, Cell<R>, Cost);
@@ -280,18 +289,20 @@ fn edge_remove(edges: &mut EdgeCounts, scope: &[usize]) -> Result<(), String> {
     Ok(())
 }
 fn local_contract<'a>(
-    bucket: impl Iterator<Item = &'a Factor<R>> + Clone,
+    bucket: impl Iterator<Item = &'a Factor<R>>,
     out: &[usize],
     v: usize,
     size: usize,
 ) -> Result<Factor<R>, String> {
+    let mapped: Vec<_> = bucket.map(|f| (f, local_projection(&f.scope, out, v))).collect();
     let mut vals = Vec::with_capacity(size);
     for m in 0..size {
         let mut pair = [None, None];
         for (j, positive) in [false, true].into_iter().enumerate() {
             let mut x = Some(one());
-            for f in bucket.clone() {
-                let b = &f.values[mask(&f.scope, out, m, v, positive)];
+            let assignment = m | (usize::from(positive) << out.len());
+            for (f, positions) in &mapped {
+                let b = &f.values[local_index(&positions[..f.scope.len()], assignment)];
                 x = match (x, b) {
                     (Some(a), Some(b)) => Some(rmul(&a, b)?),
                     _ => None,
@@ -2772,6 +2783,33 @@ mod tests {
         assert_eq!(a, b);
         assert!(a.1.is_empty());
         assert_eq!(a.3.width, 5);
+    }
+    #[test]
+    fn local_projection_preserves_ordered_factor_indices() {
+        // Exhaust every subset of six output bits with any pivot position.
+        for k in 0..=6 {
+            let out: Vec<_> = (0..k).map(|v| 2*v+2).collect();
+            for pivot in (1..=2*k+1).step_by(2) {
+                for mask in 0..(1usize << k) {
+                    let mut scope: Vec<_> = out.iter().enumerate()
+                        .filter_map(|(i, &v)| (mask & (1 << i) != 0).then_some(v))
+                        .chain([pivot]).collect();
+                    scope.sort_unstable();
+                    let positions = local_projection(&scope, &out, pivot);
+                    for m in 0..(1usize << k) {
+                        for positive in [false, true] {
+                            let reference = scope.iter().enumerate().fold(0, |a, (j, u)| {
+                                let set = if *u == pivot { positive } else {
+                                    m & (1 << out.binary_search(u).unwrap()) != 0
+                                };
+                                a | (usize::from(set) << j)
+                            });
+                            assert_eq!(local_index(&positions[..scope.len()], m | (usize::from(positive) << out.len())), reference);
+                        }
+                    }
+                }
+            }
+        }
     }
     #[test]
     fn exact_local_support_and_free_axes() {

@@ -243,6 +243,7 @@ fn rscalar(s: Cell<R>, f: Cell<R>) -> Result<Cell<R>, String> {
         _ => Ok(None),
     }
 }
+#[cfg(test)]
 fn mask(scope: &[usize], out: &[usize], m: usize, pivot: usize, positive: bool) -> usize {
     scope.iter().enumerate().fold(0, |a, (j, u)| {
         let set = if *u == pivot {
@@ -279,19 +280,48 @@ fn edge_remove(edges: &mut EdgeCounts, scope: &[usize]) -> Result<(), String> {
     }
     Ok(())
 }
+// Both scopes are sorted. Compress the output's selected bits, then
+// insert the pivot at its original factor coordinate. Scope lookup is once
+// per factor instead of once per visited assignment and pivot value.
+fn local_index(mut selected: usize, pivot: usize, m: usize, positive: bool) -> usize {
+    let mut compact = 0;
+    let mut dst = 1;
+    while selected != 0 {
+        let low = selected & selected.wrapping_neg();
+        compact |= usize::from(m & low != 0) * dst;
+        selected &= selected - 1;
+        dst <<= 1;
+    }
+    let below = pivot - 1;
+    (compact & below) | ((compact & !below) << 1) | if positive { pivot } else { 0 }
+}
 fn local_contract<'a>(
     bucket: impl Iterator<Item = &'a Factor<R>> + Clone,
     out: &[usize],
     v: usize,
     size: usize,
 ) -> Result<Factor<R>, String> {
+    let projections: Vec<_> = bucket
+        .map(|f| {
+            let mut selected = 0;
+            let mut pivot = 0;
+            for (j, u) in f.scope.iter().enumerate() {
+                if *u == v {
+                    pivot = 1 << j;
+                } else {
+                    selected |= 1 << out.binary_search(u).expect("scope subset");
+                }
+            }
+            (f, selected, pivot)
+        })
+        .collect();
     let mut vals = Vec::with_capacity(size);
     for m in 0..size {
         let mut pair = [None, None];
         for (j, positive) in [false, true].into_iter().enumerate() {
             let mut x = Some(one());
-            for f in bucket.clone() {
-                let b = &f.values[mask(&f.scope, out, m, v, positive)];
+            for &(f, selected, pivot) in &projections {
+                let b = &f.values[local_index(selected, pivot, m, positive)];
                 x = match (x, b) {
                     (Some(a), Some(b)) => Some(rmul(&a, b)?),
                     _ => None,
@@ -2594,6 +2624,27 @@ mod tests {
             b.insert(i);
         }
         assert_eq!(a.union_count(b), 7);
+    }
+    #[test]
+    fn local_index_matches_scope_lookup() {
+        for n in 0..=6 {
+            let vars: Vec<_> = (1..=n + 1).collect();
+            for &v in &vars {
+                let out: Vec<_> = vars.iter().copied().filter(|&x| x != v).collect();
+                for selected in 0..1usize << n {
+                    let scope: Vec<_> = vars.iter().copied()
+                        .filter(|&x| x == v || selected & (1 << out.binary_search(&x).unwrap()) != 0)
+                        .collect();
+                    let pivot = 1 << scope.binary_search(&v).unwrap();
+                    for m in 0..1usize << n {
+                        for positive in [false, true] {
+                            assert_eq!(local_index(selected, pivot, m, positive),
+                                       mask(&scope, &out, m, v, positive));
+                        }
+                    }
+                }
+            }
+        }
     }
     #[test]
     fn mask_fill_matches_set_reference() {

@@ -3006,3 +3006,109 @@ mod deferred_ee_research_tests {
         assert!(deferred_pair(&q).is_none());
     }
 }
+
+// Review only. Test module under factor_prejoin.rs. No file reads or shared state.
+#[cfg(test)]
+mod certified_delta {
+    use super::*;
+    // A private unmodified entry represents one validated local contraction.
+    // Inputs are in actual bucket order; the caller owns incidence, width and live caps.
+    struct Entry {
+        pivot: usize,
+        out: Vec<usize>,
+        inputs: Vec<Factor<R>>,
+        answer: Factor<R>,
+    }
+    impl Entry {
+        fn new(pivot: usize, out: Vec<usize>, inputs: Vec<Factor<R>>) -> Result<Self, String> {
+            let answer = local_contract(inputs.iter(), &out, pivot, 1 << out.len())?;
+            Ok(Self {
+                pivot,
+                out,
+                inputs,
+                answer,
+            })
+        }
+        // true if a call was required, then true if successors must be invalidated.
+        // All failures leave the committed row unchanged.
+        fn refresh(&mut self, inputs: &[Factor<R>]) -> Result<(bool, bool), String> {
+            if self.inputs == inputs {
+                return Ok((false, false));
+            }
+            if inputs.len() != self.inputs.len()
+                || self
+                    .inputs
+                    .iter()
+                    .zip(inputs)
+                    .any(|(a, b)| a.scope != b.scope || a.values.len() != b.values.len())
+            {
+                return Err("input shape".into());
+            }
+            let candidate =
+                local_contract(inputs.iter(), &self.out, self.pivot, 1 << self.out.len())?;
+            if self.answer.scope != candidate.scope {
+                return Err("output shape".into());
+            }
+            let propagate = self.answer != candidate;
+            self.inputs.clone_from_slice(inputs);
+            self.answer = candidate;
+            Ok((true, propagate))
+        }
+    }
+    fn cell(x: i32, y: i32) -> Cell<R> {
+        Some((x.into(), y.into()))
+    }
+    fn unary(a: Cell<R>, b: Cell<R>) -> Factor<R> {
+        Factor {
+            scope: vec![1],
+            values: vec![a, b],
+        }
+    }
+    #[test]
+    fn every_pair_of_updates() {
+        let vals = [
+            None,
+            cell(0, 0),
+            cell(1, 0),
+            cell(-1, 0),
+            cell(0, 1),
+            cell(0, -1),
+        ];
+        for a in &vals {
+            for b in &vals {
+                for c in &vals {
+                    for d in &vals {
+                        let old = unary(a.clone(), b.clone());
+                        let next = unary(c.clone(), d.clone());
+                        let mut e = Entry::new(1, vec![], vec![old.clone()]).unwrap();
+                        let expected = radd(c.clone(), d.clone()).unwrap();
+                        let changed = e.answer.values[0] != expected;
+                        assert_eq!(
+                            e.refresh(std::slice::from_ref(&next)).unwrap(),
+                            (old != next, changed)
+                        );
+                        assert_eq!(e.answer.values[0], expected);
+                        assert_eq!(e.refresh(&[next]).unwrap(), (false, false));
+                    }
+                }
+            }
+        }
+    }
+    #[test]
+    fn rollback_on_axis_loss() {
+        let clause = Factor {
+            scope: vec![1, 2],
+            values: vec![None, Some(one()), Some(one()), Some(one())],
+        };
+        let original = vec![clause.clone(), unary(Some(one()), cell(2, 0))];
+        let mut e = Entry::new(1, vec![2], original.clone()).unwrap();
+        assert_eq!(
+            e.refresh(&[clause, unary(cell(0, 0), cell(2, 0))])
+                .unwrap_err(),
+            "output shape"
+        );
+        assert_eq!(e.refresh(&original).unwrap(), (false, false));
+        assert_eq!(e.answer.values, vec![cell(2, 0), cell(3, 0)]);
+        assert!(e.refresh(&[]).is_err())
+    }
+}

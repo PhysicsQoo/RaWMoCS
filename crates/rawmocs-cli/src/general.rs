@@ -339,21 +339,27 @@ fn components_with_parent(
     for &v in scope {
         parent[v] = v;
     }
+    let mut component_count = scope.len();
     for c in clauses.iter() {
         let first = c[0].unsigned_abs() as usize;
         for &lit in &c[1..] {
             let a = root(parent, first);
             let b = root(parent, lit.unsigned_abs() as usize);
-            parent[b] = a;
+            if a != b {
+                parent[b] = a;
+                component_count -= 1;
+            }
         }
+    }
+    // Connected residuals need no owned groups or scope copies.
+    if component_count <= 1 {
+        return Vec::new();
     }
     let mut groups: BTreeMap<usize, (Vec<usize>, Vec<Clause>)> = BTreeMap::new();
     for &v in scope {
         groups.entry(root(parent, v)).or_default().0.push(v);
     }
-    if groups.len() <= 1 {
-        return Vec::new();
-    }
+    debug_assert_eq!(groups.len(), component_count);
     // Consume the residual only when a split is known to exist. Keep the
     // original representatives, component order and per-component clause order.
     for c in std::mem::take(clauses) {
@@ -1054,7 +1060,7 @@ mod tests {
             ]
         );
         assert!(clauses.is_empty());
-        let mut connected = vec![vec![1, 2], vec![2, 3]];
+        let mut connected = vec![vec![1, 2], vec![2, 3], vec![-1, 3]];
         let original = connected.clone();
         assert!(components(&mut connected, &[1, 2, 3], 3).is_empty());
         assert_eq!(connected, original);

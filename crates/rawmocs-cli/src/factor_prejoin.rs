@@ -947,9 +947,9 @@ fn plan_words<const N: usize>(
     retained: usize,
     d: Control<'_>,
 ) -> Result<Option<Plan>, String> {
-    plan_words_impl::<N, true>(fs, nodes, policy, retained, d)
+    plan_words_impl::<N, true, true>(fs, nodes, policy, retained, d)
 }
-fn plan_words_impl<const N: usize, const MASK_PAIRS: bool>(
+fn plan_words_impl<const N: usize, const MASK_PAIRS: bool, const CACHE_FILL: bool>(
     fs: &[Factor<R>],
     nodes: &Scope,
     policy: (Option<usize>, bool),
@@ -989,6 +989,8 @@ fn plan_words_impl<const N: usize, const MASK_PAIRS: bool>(
     };
     let mut ops = Vec::new();
     let mut next = scopes.len();
+    let mut dirty = active;
+    let mut fill_cache = vec![0; vars.len()];
     while active.count() != 0 {
         deadline(d)?;
         let i = active
@@ -996,10 +998,15 @@ fn plan_words_impl<const N: usize, const MASK_PAIRS: bool>(
             .min_by_key(|&i| {
                 let nb = graph[i];
                 let degree = nb.count();
-                let fill = if policy.0.is_some() {
-                    fill_words(&graph, nb)
-                } else {
+                let fill = if policy.0.is_none() {
                     0
+                } else if CACHE_FILL {
+                    if dirty.0[i / 64] & (1u64 << (i % 64)) != 0 {
+                        fill_cache[i] = fill_words(&graph, nb);
+                    }
+                    fill_cache[i]
+                } else {
+                    fill_words(&graph, nb)
                 };
                 let v = vars[i];
                 (
@@ -1096,11 +1103,18 @@ fn plan_words_impl<const N: usize, const MASK_PAIRS: bool>(
         });
         scopes.insert(next, nb.clone());
         next += 1;
+        // Eliminating i changes adjacency only at N(i); an added edge
+        // within N(i) can change another vertex's fill only if that vertex
+        // is adjacent to an endpoint.  Mark this safe superset for replay.
+        dirty = neighbors;
         for j in neighbors.indices() {
             graph[j].remove(i);
             let mut fill = neighbors;
             fill.remove(j);
             graph[j].union(fill);
+            if CACHE_FILL && policy.0.is_some() {
+                dirty.union(graph[j]);
+            }
         }
     }
     Ok(Some(Plan { ops, cost, extra }))
@@ -2570,14 +2584,14 @@ mod tests {
                 for p in [Some(0), Some(4), None] {
                     for reverse in [true, false] {
                         let a =
-                            plan_words_impl::<4, false>(&fs, &nodes, (p, reverse), 0, d).unwrap();
+                            plan_words_impl::<4, false, false>(&fs, &nodes, (p, reverse), 0, d).unwrap();
                         let b =
-                            plan_words_impl::<4, true>(&fs, &nodes, (p, reverse), 0, d).unwrap();
+                            plan_words_impl::<4, true, true>(&fs, &nodes, (p, reverse), 0, d).unwrap();
                         assert_eq!(a, b);
                         if n <= 64 {
                             assert_eq!(
                                 a,
-                                plan_words_impl::<1, true>(&fs, &nodes, (p, reverse), 0, d)
+                                plan_words_impl::<1, true, true>(&fs, &nodes, (p, reverse), 0, d)
                                     .unwrap()
                             );
                         }

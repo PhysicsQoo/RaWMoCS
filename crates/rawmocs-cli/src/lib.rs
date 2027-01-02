@@ -139,14 +139,17 @@ impl C {
     fn mul(&self, rhs: &Self, bits: u32) -> Self {
         // GPMC ComplexMPFR does four separately rounded MPFR products.
         // rug's incomplete products can fuse, so materialize each first.
-        let arbr = Float::with_val(bits, &self.re * &rhs.re);
+        let mut re = Float::with_val(bits, &self.re * &rhs.re);
         let aibi = Float::with_val(bits, &self.im * &rhs.im);
-        let arbi = Float::with_val(bits, &self.re * &rhs.im);
+        let mut im = Float::with_val(bits, &self.re * &rhs.im);
         let aibr = Float::with_val(bits, &self.im * &rhs.re);
-        Self {
-            re: Float::with_val(bits, &arbr - &aibi),
-            im: Float::with_val(bits, &arbi + &aibr),
-        }
+        // Both destinations already have `bits` precision. MPFR supports
+        // aliasing its left operand; rug's add/sub assignment rounds to
+        // nearest at that same precision. Retain all six rounded operations
+        // while avoiding construction of two additional result Floats.
+        re -= &aibi;
+        im += &aibr;
+        Self { re, im }
     }
 }
 #[derive(Clone)]
@@ -1523,6 +1526,40 @@ mod tests {
             },
         );
         assert_eq!(invalid.unwrap_err().kind, FailureKind::InvalidInput);
+    }
+
+    #[test]
+    fn complex_mul_reuses_rounded_products_without_changing_bits() {
+        // Independent reference preserves the original four separately
+        // rounded products and newly allocated sum/difference destinations.
+        fn original(a: &C, b: &C, bits: u32) -> C {
+            let arbr = Float::with_val(bits, &a.re * &b.re);
+            let aibi = Float::with_val(bits, &a.im * &b.im);
+            let arbi = Float::with_val(bits, &a.re * &b.im);
+            let aibr = Float::with_val(bits, &a.im * &b.re);
+            C {
+                re: Float::with_val(bits, &arbr - &aibi),
+                im: Float::with_val(bits, &arbi + &aibr),
+            }
+        }
+        let values = ["0", "-0", "1", "-1", "0.1", "-0.125", "1e1000", "-1e-1000"];
+        let mut cases = 0;
+        for bits in [100, 200, 333, 432] {
+            let operands: Vec<_> = values
+                .iter()
+                .flat_map(|&r| values.iter().map(move |&i| C::decimal(bits, r, i).unwrap()))
+                .collect();
+            for a in &operands {
+                for b in &operands {
+                    let old = original(a, b, bits);
+                    let new = a.mul(b, bits);
+                    assert_eq!(MpfrValue(old.re).binary(), MpfrValue(new.re).binary());
+                    assert_eq!(MpfrValue(old.im).binary(), MpfrValue(new.im).binary());
+                    cases += 1;
+                }
+            }
+        }
+        assert_eq!(cases, 16384);
     }
 
     #[test]
